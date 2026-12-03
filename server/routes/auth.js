@@ -1,10 +1,10 @@
 const express = require('express');
 const router = express.Router();
-const { register, login, getMe, changePassword } = require('../controllers/authController');
+const { login, getMe, changePassword } = require('../controllers/authController');
 const { auth } = require('../middleware/auth');
 
-// Public routes
-router.post('/register', register);
+// Public routes. There is no public registration: administrators are created with
+// create-admin.js and therapist accounts from the administration panel.
 router.post('/login', login);
 
 // Protected route

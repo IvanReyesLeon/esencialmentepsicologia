@@ -2,6 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { API_ROOT } from '../services/api';
 import './RemindersTab.css';
 
+const authHeaders = () => ({ Authorization: `Bearer ${localStorage.getItem('token')}` });
+
 const RemindersTab = () => {
     const [reminders, setReminders] = useState([]);
     const [stats, setStats] = useState({ pending: 0, sent: 0, failed: 0 });
@@ -20,7 +22,7 @@ const RemindersTab = () => {
         setLoading(true);
         try {
             const statusParam = filter === 'all' ? '' : `?status=${filter}`;
-            const response = await fetch(`${API_ROOT}/api/admin/reminders${statusParam}`);
+            const response = await fetch(`${API_ROOT}/api/admin/reminders${statusParam}`, { headers: authHeaders() });
             if (response.ok) {
                 const data = await response.json();
                 setReminders(data);
@@ -34,7 +36,7 @@ const RemindersTab = () => {
 
     const fetchStats = async () => {
         try {
-            const response = await fetch(`${API_ROOT}/api/admin/reminders/stats`);
+            const response = await fetch(`${API_ROOT}/api/admin/reminders/stats`, { headers: authHeaders() });
             if (response.ok) {
                 const data = await response.json();
                 setStats(data);
@@ -52,7 +54,7 @@ const RemindersTab = () => {
         setEmailPreview(null);
 
         try {
-            const response = await fetch(`${API_ROOT}/api/admin/reminders/${reminder.id}/email`);
+            const response = await fetch(`${API_ROOT}/api/admin/reminders/${reminder.id}/email`, { headers: authHeaders() });
             if (response.ok) {
                 const data = await response.json();
                 setEmailPreview(data);

@@ -35,12 +35,7 @@ const generateInternalEmail = (fullName) => {
 };
 
 // Helper: Generate password from first name
-const generatePassword = (fullName) => {
-  const firstName = fullName.split(' ')[0].toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, ''); // Remove accents
-  return firstName + '123';
-};
+const generatePassword = () => require('crypto').randomBytes(12).toString('base64url');
 
 // @desc    Get all therapists
 // @route   GET /api/therapists
@@ -268,7 +263,7 @@ exports.createTherapistAccount = async (req, res) => {
 
     // Auto-generate internal email and password
     const internalEmail = generateInternalEmail(full_name);
-    const password = generatePassword(full_name);
+    const password = generatePassword();
 
     // Determines the calendar tag (alias or first name)
     const calendarTag = calendar_alias || full_name.split(' ')[0].toLowerCase();
@@ -387,7 +382,7 @@ exports.createAccountForTherapist = async (req, res) => {
     }
 
     const internalEmail = generateInternalEmail(therapistCheck.full_name);
-    const password = generatePassword(therapistCheck.full_name);
+    const password = generatePassword();
 
     const userData = {
       email: internalEmail,

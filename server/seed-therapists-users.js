@@ -23,7 +23,8 @@ const seedUsers = async () => {
 
         for (const t of THERAPISTS) {
             const email = `${t.name}@esencialmentepsicologia.com`;
-            const password = `${t.name}123`;
+            // Random and never printed: the person sets access with an administrator.
+            const password = require('crypto').randomBytes(24).toString('base64url');
 
             // Check if user exists (by email OR therapist_id)
             const check = await pool.query(

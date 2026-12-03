@@ -1,42 +1,25 @@
-// Script para crear el usuario administrador inicial
+// Creates an administrator from the command line. Nothing is stored in the repository.
+//   ADMIN_EMAIL=... ADMIN_USERNAME=... ADMIN_PASSWORD=... node create-admin.js
 require('dotenv').config();
-const mongoose = require('mongoose');
-const User = require('./models/User');
 
-async function createAdmin() {
+async function main() {
+  const { ADMIN_EMAIL, ADMIN_USERNAME, ADMIN_PASSWORD } = process.env;
+  if (!ADMIN_EMAIL || !ADMIN_USERNAME || !ADMIN_PASSWORD || ADMIN_PASSWORD.length < 14) {
+    throw new Error('Define ADMIN_EMAIL, ADMIN_USERNAME y ADMIN_PASSWORD (14 caracteres como mínimo).');
+  }
+  const { pool } = require('./config/db');
+  const { createUser, findUserByEmail } = require('./models/userQueries');
   try {
-    console.log('Conectando a MongoDB...');
-    await mongoose.connect(process.env.MONGODB_URI);
-    console.log('✅ Conectado a MongoDB');
-
-    // Verificar si ya existe un admin
-    const existingAdmin = await User.findOne({ role: 'admin' });
-    if (existingAdmin) {
-      console.log('⚠️  Ya existe un usuario administrador');
-      console.log('Email:', existingAdmin.email);
-      process.exit(0);
-    }
-
-    // Crear nuevo administrador
-    const admin = new User({
-      username: 'directora',
-      email: 'directora@esencialmentepsicologia.com',
-      password: 'admin123',
-      role: 'admin'
-    });
-
-    await admin.save();
-    console.log('✅ Usuario administrador creado exitosamente');
-    console.log('📧 Email: directora@esencialmentepsicologia.com');
-    console.log('🔑 Contraseña: admin123');
-    console.log('');
-    console.log('🚨 IMPORTANTE: Cambia la contraseña después del primer login');
-    
-  } catch (error) {
-    console.error('❌ Error:', error.message);
+    if (await findUserByEmail(ADMIN_EMAIL)) throw new Error('Ya existe una cuenta con ese email; no se modifica.');
+    const user = await createUser(ADMIN_USERNAME, ADMIN_EMAIL, ADMIN_PASSWORD, 'admin');
+    await pool.query("UPDATE users SET role_id = (SELECT id FROM roles WHERE name = 'admin') WHERE id = $1", [user.id]);
+    console.log('Administrador creado con id', user.id);
   } finally {
-    process.exit(0);
+    await pool.end();
   }
 }
 
-createAdmin();
+main().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

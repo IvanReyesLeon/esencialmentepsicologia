@@ -33,6 +33,12 @@ const admin = (req, res, next) => {
   }
 };
 
+// Public listings that reveal unpublished content when a query flag is present.
+const adminWhen = isPrivate => (req, res, next) => isPrivate(req)
+  ? auth(req, res, () => admin(req, res, next))
+  : next();
+
 module.exports = auth;
+module.exports.adminWhen = adminWhen;
 module.exports.auth = auth;
 module.exports.admin = admin;

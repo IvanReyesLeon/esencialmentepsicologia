@@ -4,6 +4,7 @@
   "description": "Backend for Psychology Clinic Website",
   "main": "server.js",
   "scripts": {
+    "test:security": "node --test security.test.cjs",
     "start": "node server.js",
     "dev": "nodemon server.js"
   },

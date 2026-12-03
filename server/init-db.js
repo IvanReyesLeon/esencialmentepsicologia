@@ -19,7 +19,7 @@ async function initDatabase() {
         username VARCHAR(100) UNIQUE NOT NULL,
         email VARCHAR(255) UNIQUE NOT NULL,
         password VARCHAR(255) NOT NULL,
-        role VARCHAR(20) DEFAULT 'admin' CHECK (role IN ('admin', 'therapist')),
+        role VARCHAR(20) CHECK (role IN ('admin', 'therapist')),
         is_active BOOLEAN DEFAULT true,
         created_at TIMESTAMP DEFAULT NOW(),
         updated_at TIMESTAMP DEFAULT NOW()
@@ -228,14 +228,7 @@ async function initDatabase() {
       ON CONFLICT (name) DO NOTHING
     `);
 
-        // 18. Crear usuario administrador por defecto
-        console.log('👤 Creando usuario administrador...');
-        const hashedPassword = await bcrypt.hash('admin123', 10);
-        await client.query(`
-      INSERT INTO users (username, email, password, role)
-      VALUES ($1, $2, $3, $4)
-      ON CONFLICT (email) DO NOTHING
-    `, ['admin', 'admin@esencialmentepsicologia.com', hashedPassword, 'admin']);
+        // 18. El primer administrador se crea aparte con create-admin.js
 
         // 19. Insertar precios por defecto
         console.log('💰 Insertando precios por defecto...');
@@ -281,8 +274,6 @@ async function initDatabase() {
         console.log('✅ Base de datos inicializada correctamente!');
         console.log('');
         console.log('📌 Usuario administrador creado:');
-        console.log('   Email: admin@esencialmentepsicologia.com');
-        console.log('   Contraseña: admin123');
         console.log('');
         console.log('⚠️  IMPORTANTE: Cambia esta contraseña en producción!');
 

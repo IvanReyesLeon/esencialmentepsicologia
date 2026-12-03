@@ -41,7 +41,7 @@ async function migrate() {
         await client.query(`
             UPDATE users 
             SET role_id = $1 
-            WHERE role_id IS NULL AND (role = 'admin' OR role IS NULL)
+            WHERE role_id IS NULL AND role = 'admin'
         `, [adminRoleId]);
 
         // 3. Modify THERAPISTS table

@@ -23,7 +23,7 @@ exports.getAllPosts = async (req, res) => {
 exports.getPostBySlug = async (req, res) => {
     try {
         const post = await postQueries.getPostBySlug(req.params.slug);
-        if (!post) {
+        if (!post || !post.published) {
             return res.status(404).json({ error: 'Post no encontrado' });
         }
         res.json(post);

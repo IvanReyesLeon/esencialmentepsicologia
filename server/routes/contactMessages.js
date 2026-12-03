@@ -1,12 +1,12 @@
 const express = require('express');
 const router = express.Router();
-const auth = require('../middleware/auth');
+const { auth, admin } = require('../middleware/auth');
 const { getAllMessages, getUnreadMessages, markAsRead, markAsUnread, deleteMessage, getMessageStats } = require('../models/contactQueries');
 
 // @desc    Get all contact messages
 // @route   GET /api/admin/contact-messages
 // @access  Private/Admin
-router.get('/', auth, async (req, res) => {
+router.get('/', auth, admin, async (req, res) => {
     try {
         const limit = parseInt(req.query.limit) || 100;
         const offset = parseInt(req.query.offset) || 0;
@@ -24,7 +24,7 @@ router.get('/', auth, async (req, res) => {
 // @desc    Get unread messages
 // @route   GET /api/admin/contact-messages/unread
 // @access  Private/Admin
-router.get('/unread', auth, async (req, res) => {
+router.get('/unread', auth, admin, async (req, res) => {
     try {
         const messages = await getUnreadMessages();
         res.json(messages);
@@ -37,7 +37,7 @@ router.get('/unread', auth, async (req, res) => {
 // @desc    Mark message as read
 // @route   PUT /api/admin/contact-messages/:id/read
 // @access  Private/Admin
-router.put('/:id/read', auth, async (req, res) => {
+router.put('/:id/read', auth, admin, async (req, res) => {
     try {
         const message = await markAsRead(req.params.id);
         if (!message) {
@@ -53,7 +53,7 @@ router.put('/:id/read', auth, async (req, res) => {
 // @desc    Mark message as unread
 // @route   PUT /api/admin/contact-messages/:id/unread
 // @access  Private/Admin
-router.put('/:id/unread', auth, async (req, res) => {
+router.put('/:id/unread', auth, admin, async (req, res) => {
     try {
         const message = await markAsUnread(req.params.id);
         if (!message) {
@@ -69,7 +69,7 @@ router.put('/:id/unread', auth, async (req, res) => {
 // @desc    Delete message
 // @route   DELETE /api/admin/contact-messages/:id
 // @access  Private/Admin
-router.delete('/:id', auth, async (req, res) => {
+router.delete('/:id', auth, admin, async (req, res) => {
     try {
         const message = await deleteMessage(req.params.id);
         if (!message) {

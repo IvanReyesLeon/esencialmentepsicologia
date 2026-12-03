@@ -46,8 +46,13 @@ const AdminDashboard = () => {
 
     try {
       const parsedUser = JSON.parse(userData);
-      // Ensure role exists (handle legacy login data)
-      if (!parsedUser.role) parsedUser.role = 'admin';
+      // Sessions stored without a role must sign in again; never assume privileges.
+      if (!parsedUser.role) {
+        localStorage.removeItem('token');
+        localStorage.removeItem('user');
+        navigate('/admin');
+        return;
+      }
       setUser(parsedUser);
     } catch (error) {
       navigate('/admin');

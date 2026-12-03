@@ -2,49 +2,9 @@ const jwt = require('jsonwebtoken');
 const {
   findUserByEmail,
   findUserById,
-  createUser,
   verifyPassword,
   updateUser
 } = require('../models/userQueries');
-
-// @desc    Register a new admin user (only for initial setup)
-// @route   POST /api/auth/register
-// @access  Public (should be protected in production after initial setup)
-exports.register = async (req, res) => {
-  try {
-    const { username, email, password } = req.body;
-
-    // Check if user already exists
-    const existingUser = await findUserByEmail(email);
-    if (existingUser) {
-      return res.status(400).json({ message: 'User already exists' });
-    }
-
-    // Create new user
-    const user = await createUser(username, email, password, 'admin');
-
-    // Create token
-    const payload = {
-      userId: user.id,
-      role: user.role
-    };
-
-    const token = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: '1d' });
-
-    res.status(201).json({
-      token,
-      user: {
-        id: user.id,
-        username: user.username,
-        email: user.email,
-        role: user.role
-      }
-    });
-  } catch (error) {
-    console.error('Registration error:', error);
-    res.status(500).json({ message: 'Server error during registration' });
-  }
-};
 
 // @desc    Authenticate user & get token
 // @route   POST /api/auth/login
@@ -68,7 +28,7 @@ exports.login = async (req, res) => {
     // Create token
     const payload = {
       userId: user.id,
-      role: user.role || 'admin', // Default fallboack
+      role: user.role,
       therapistId: user.therapist_id
     };
 
@@ -80,7 +40,7 @@ exports.login = async (req, res) => {
         id: user.id,
         username: user.username,
         email: user.email,
-        role: user.role || 'admin',
+        role: user.role,
         therapist_id: user.therapist_id
       }
     });

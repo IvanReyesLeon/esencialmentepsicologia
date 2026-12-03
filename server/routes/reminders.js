@@ -1,10 +1,10 @@
 const express = require('express');
 const router = express.Router();
+const { auth, admin } = require('../middleware/auth');
 const { getReminderStats, getReminders, getReminderEmailPreview } = require('../services/reminderService');
 
-// Note: These routes are under /api/admin/reminders which is accessible from the Admin panel
-// The Admin panel has its own password protection (admin2024)
-// For a production app, you'd want proper JWT auth here
+// Reminders contain personal data: administrators only.
+router.use(auth, admin);
 
 /**
  * GET /api/admin/reminders/stats

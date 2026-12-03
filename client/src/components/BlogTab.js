@@ -4,6 +4,7 @@ import 'react-quill/dist/quill.snow.css';
 import { API_ROOT } from '../services/api';
 
 const API_URL = `${API_ROOT}/api`;
+const authHeaders = () => ({ Authorization: `Bearer ${localStorage.getItem('token')}` });
 
 const BlogTab = () => {
     const [posts, setPosts] = useState([]);
@@ -31,7 +32,8 @@ const BlogTab = () => {
     const fetchPosts = async () => {
         try {
             setLoading(true);
-            const res = await fetch(`${API_URL}/posts?admin=true`);
+            const res = await fetch(`${API_URL}/posts?admin=true`, { headers: authHeaders() });
+            if (!res.ok) throw new Error('Error loading posts');
             const data = await res.json();
             setPosts(data);
         } catch (error) {
@@ -78,7 +80,8 @@ const BlogTab = () => {
     const handleDelete = async (id) => {
         if (window.confirm('¿Estás seguro de eliminar este post?')) {
             try {
-                await fetch(`${API_URL}/posts/${id}`, { method: 'DELETE' });
+                const res = await fetch(`${API_URL}/posts/${id}`, { method: 'DELETE', headers: authHeaders() });
+                if (!res.ok) throw new Error('Error deleting post');
                 fetchPosts();
             } catch (error) {
                 console.error('Error deleting post:', error);
@@ -139,7 +142,8 @@ const BlogTab = () => {
 
             const res = await fetch(url, {
                 method,
-                // Headers are not needed for FormData, browser sets them automatically with boundary
+                // The browser sets the multipart content type and boundary itself.
+                headers: authHeaders(),
                 body: data
             });
 
