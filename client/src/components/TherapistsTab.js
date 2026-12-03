@@ -247,7 +247,7 @@ const TherapistsTab = ({ therapists = [], onRefresh }) => {
                     onRefresh();
                     setToast({ message: '✓ Terapeuta eliminado', type: 'success' });
                 } catch (err) {
-                    setToast({ message: 'Error al eliminar', type: 'error' });
+                    setToast({ message: error.response?.data?.message || 'Error al eliminar', type: 'error' });
                 }
             }
         }

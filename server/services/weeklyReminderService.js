@@ -65,14 +65,14 @@ const sendWeeklyReminders = async () => {
                 });
 
                 if (error) {
-                    console.error(`❌ Error sending weekly reminder to ${email}:`, error);
+                    console.error(`❌ Error sending weekly reminder `, error.name || 'error');
                     errorCount++;
                 } else {
-                    console.log(`✅ Weekly reminder sent to ${email}`);
+                    console.log(`✅ Weekly reminder sent`);
                     sentCount++;
                 }
             } catch (err) {
-                console.error(`❌ Exception sending to ${email}:`, err);
+                console.error(`❌ Exception sending `, err.name || 'error');
                 errorCount++;
             }
 

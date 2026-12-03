@@ -43,7 +43,7 @@ async function seedTherapists() {
       adminUser = await User.create({
         username: 'admin',
         email: 'admin@esencialmentepsicologia.com',
-        password: 'admin123', // This will be hashed by the pre-save middleware
+        password: process.env.SEED_ADMIN_PASSWORD, // Never stored in the repository
         role: 'admin'
       });
     }

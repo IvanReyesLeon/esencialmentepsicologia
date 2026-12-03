@@ -25,6 +25,7 @@ import BlogPost from './pages/BlogPost';
 import PrivacyPolicy from './pages/PrivacyPolicy';
 import CookiePolicy from './pages/CookiePolicy';
 import AdminLogin from './pages/AdminLogin';
+import { ActivateAccount, ConfirmSecurityEmail } from './pages/AccountLinks';
 import AdminDashboard from './pages/AdminDashboard';
 import PsicoAccesible from './pages/PsicoAccesible';
 import LocalHub from './pages/LocalHub';
@@ -95,6 +96,8 @@ function App() {
           {/* Admin Routes - No Navbar/Footer */}
           <Route path="/admin" element={<AdminLogin />} />
           <Route path="/admin/dashboard" element={<AdminDashboard />} />
+          <Route path="/admin/activar" element={<ActivateAccount />} />
+          <Route path="/admin/verificar-correo" element={<ConfirmSecurityEmail />} />
 
           {/* Regional SEO & GEO Routes */}
           <Route path="/psicologo-valles-occidental" element={<LocalHub />} />

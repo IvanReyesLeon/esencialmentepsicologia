@@ -5,6 +5,7 @@
   "main": "server.js",
   "scripts": {
     "test:security": "node --test security.test.cjs",
+    "test:accounts": "node test-fixtures/run-accounts-gate.js",
     "start": "node server.js",
     "dev": "nodemon server.js"
   },

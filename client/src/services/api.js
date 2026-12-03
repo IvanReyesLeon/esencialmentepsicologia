@@ -17,7 +17,7 @@ const api = axios.create({
   headers: { 'Content-Type': 'application/json' },
 });
 
-api.interceptors.request.use((config) => {
+const withSession = (config) => {
   const token = localStorage.getItem('token');
   if (token) config.headers.Authorization = `Bearer ${token}`;
   // Si el cuerpo es FormData, dejar que el navegador establezca el boundary
@@ -25,19 +25,84 @@ api.interceptors.request.use((config) => {
     delete config.headers['Content-Type'];
   }
   return config;
+};
+
+export const storeSession = ({ token, user }) => {
+  localStorage.setItem('token', token);
+  localStorage.setItem('user', JSON.stringify(user));
+};
+
+export const clearSession = () => {
+  localStorage.removeItem('token');
+  localStorage.removeItem('user');
+};
+
+// A closed or revoked session sends the person back to the sign-in page.
+const onSessionEnd = (error) => {
+  if (error.response?.status === 401 && error.response.data?.code === 'SESSION_ENDED') {
+    clearSession();
+    if (window.location.pathname.startsWith('/admin/')) window.location.assign('/admin');
+  }
+  return Promise.reject(error);
+};
+
+api.interceptors.request.use(withSession);
+api.interceptors.response.use(undefined, onSessionEnd);
+
+// Sign-in goes through our own domain so the trusted-device cookie is a first-party,
+// HttpOnly cookie that scripts cannot read.
+const authApi = axios.create({
+  baseURL: isProduction ? '/api' : `${API_ROOT}/api`,
+  withCredentials: true,
+  headers: { 'Content-Type': 'application/json' },
 });
+authApi.interceptors.request.use(withSession);
+authApi.interceptors.response.use(undefined, onSessionEnd);
 
 export const authAPI = {
-  login: (credentials) => api.post('/auth/login', credentials),
-  getMe: () => api.get('/auth/me'),
+  login: (credentials) => authApi.post('/auth/login', credentials),
+  verifyCode: (data) => authApi.post('/auth/verify-code', data),
+  resendCode: (challenge) => authApi.post('/auth/resend-code', { challenge }),
+  setPassword: (data) => authApi.post('/auth/set-password', data),
+  getMe: () => authApi.get('/auth/me'),
+  changePassword: (data) => authApi.post('/auth/change-password', data),
+  logout: () => authApi.post('/auth/logout'),
+  logoutAll: () => authApi.post('/auth/logout-all'),
+  startMailboxCheck: () => authApi.post('/auth/verify-mailbox'),
+  confirmMailbox: (data) => authApi.post('/auth/verify-mailbox/confirm', data),
+  recover: (email) => authApi.post('/auth/recover', { email }),
+  verifyRecovery: (data) => authApi.post('/auth/recover/verify', data),
+  confirmEmail: (token) => authApi.post('/auth/confirm-email', { token }),
+  invitation: (token) => authApi.post('/auth/invitation', { token }),
+  activate: (data) => authApi.post('/auth/activate', data),
+};
+
+export const securityAPI = {
+  overview: () => authApi.get('/admin/security'),
+  stepUp: (password) => authApi.post('/admin/security/step-up', { password }),
+  confirmStepUp: (data) => authApi.post('/admin/security/step-up/confirm', data),
+  invite: (data) => authApi.post('/admin/security/users', data),
+  sendInvitation: (id) => authApi.post(`/admin/security/users/${id}/invitation`),
+  cancelInvitation: (id) => authApi.delete(`/admin/security/users/${id}/invitation`),
+  setSecurityEmail: (id, email) => authApi.put(`/admin/security/users/${id}/security-email`, { email }),
+  confirmSecurityEmail: (id) => authApi.post(`/admin/security/users/${id}/security-email/confirm`),
+  sendAddressCheck: (id) => authApi.post(`/admin/security/users/${id}/security-email/check`),
+  closeSessions: (id) => authApi.post(`/admin/security/users/${id}/close-sessions`),
+  requirePasswordChange: (id) => authApi.post(`/admin/security/users/${id}/require-password-change`),
+  setActive: (id, active) => authApi.put(`/admin/security/users/${id}/active`, { active }),
+  revokeUserDevices: (id) => authApi.delete(`/admin/security/users/${id}/devices`),
+  revokeDevice: (id) => authApi.delete(`/admin/security/devices/${id}`),
+  logoutEveryone: () => authApi.post('/admin/security/logout-everyone'),
+  revokeEveryDevice: () => authApi.delete('/admin/security/devices'),
+  requireEveryPasswordChange: () => authApi.post('/admin/security/require-password-change'),
+  setEnforcement: (enabled) => authApi.put('/admin/security/enforcement', { enabled }),
+  setInvitationHours: (hours) => authApi.put('/admin/security/invitation-hours', { hours }),
 };
 
 export const therapistAPI = {
   getAll: () => api.get('/therapists'),
   getById: (id) => api.get(`/therapists/${id}`),
   create: (data) => api.post('/therapists', data),
-  createAccount: (data) => api.post('/therapists/account', data),
-  createAccountForExisting: (id, data) => api.post(`/therapists/${id}/account`, data),
   getUsedColors: () => api.get('/therapists/colors/used'),
   getWithoutAccount: () => api.get('/therapists/without-account'),
   getWithAccount: () => api.get('/therapists/with-account'),

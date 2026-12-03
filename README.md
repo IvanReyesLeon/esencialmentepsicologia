@@ -97,33 +97,15 @@ mongod
 
 ### 4. Crear usuario administrador
 
-Ejecuta este script para crear el primer usuario administrador:
+No hay contraseñas por defecto. El primer administrador se crea desde la línea de órdenes,
+definiendo las variables solo en esa sesión:
 
 ```bash
 cd server
-node -e "
-const mongoose = require('mongoose');
-const User = require('./models/User');
-require('dotenv').config();
-
-mongoose.connect(process.env.MONGODB_URI)
-  .then(async () => {
-    const admin = new User({
-      username: 'admin',
-      email: 'admin@esencialmentepsicologia.com',
-      password: 'admin123',
-      role: 'admin'
-    });
-    await admin.save();
-    console.log('Usuario administrador creado');
-    process.exit(0);
-  })
-  .catch(err => {
-    console.error('Error:', err);
-    process.exit(1);
-  });
-"
+ADMIN_EMAIL=... ADMIN_USERNAME=... ADMIN_PASSWORD=... node create-admin.js
 ```
+
+El resto de cuentas se crean por invitación desde el panel de administración.
 
 ## Ejecución
 

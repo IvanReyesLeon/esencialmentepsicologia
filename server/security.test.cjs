@@ -23,14 +23,22 @@ const users = [
     { id: 2, username: 'qa_therapist', email: 'therapist@example.test', password: hash, role: 'therapist', is_active: true, therapist_id: 5 },
     { id: 3, username: 'qa_norole', email: 'norole@example.test', password: hash, role: null, is_active: true },
     { id: 4, username: 'qa_inactive', email: 'inactive@example.test', password: hash, role: 'admin', is_active: false }
-];
+].map(user => ({ ...user, activated_at: new Date() }));
 const statements = [];
+// Open sessions: identifier -> user. One per fixture account, plus those created by signing in.
+const sessions = new Map(users.map(user => [`s${user.id}`, user.id]));
 const posts = [{ id: 1, slug: 'draft', published: false }, { id: 2, slug: 'live', published: true }];
 
 const query = async (sql, params = []) => {
     statements.push(sql);
     let rows = [];
-    if (/FROM users WHERE email/i.test(sql)) rows = users.filter(user => user.email === params[0]);
+    if (/INSERT INTO auth_sessions/i.test(sql)) sessions.set(params[0], params[1]);
+    else if (/FROM security_settings/i.test(sql)) rows = [{ enforcement: false }];
+    else if (/FROM auth_sessions s/i.test(sql)) {
+        const [sid, id] = params;
+        if (sessions.get(sid) === id) rows = users.filter(user => user.id === id && user.is_active)
+            .map(user => ({ ...user, auth_session_id: sid }));
+    } else if (/FROM users WHERE email/i.test(sql)) rows = users.filter(user => user.email === params[0]);
     else if (/FROM users WHERE id/i.test(sql)) rows = users.filter(user => user.id === params[0]);
     else if (/FROM posts WHERE slug/i.test(sql)) rows = posts.filter(post => post.slug === params[0]);
     else if (/FROM posts/i.test(sql)) rows = posts.filter(post => !/published = true/.test(sql) || post.published);
@@ -52,6 +60,7 @@ const MOUNTS = {
     'therapists.js': '/api/therapists',
     'pricing.js': '/api/pricing',
     'contact.js': '/api/contact',
+    'security.js': '/api/admin/security',
     'workshops.js': '/api/workshops',
     'contactMessages.js': '/api/admin/contact-messages',
     'posts.js': '/api/posts',
@@ -60,7 +69,10 @@ const MOUNTS = {
 
 // The complete list of routes reachable without a session. Adding one is a decision.
 const PUBLIC = new Set([
-    'POST /api/auth/login',
+    'POST /api/auth/login', 'POST /api/auth/verify-code', 'POST /api/auth/resend-code', 'POST /api/auth/set-password',
+    // Recovery and links sent to a security address: each needs a secret that only reaches that mailbox.
+    'POST /api/auth/recover', 'POST /api/auth/recover/verify', 'POST /api/auth/confirm-email',
+    'POST /api/auth/invitation', 'POST /api/auth/activate',
     'GET /api/therapists', 'GET /api/therapists/:id',
     'GET /api/pricing', 'GET /api/pricing/:id',
     'POST /api/contact',
@@ -70,7 +82,8 @@ const PUBLIC = new Set([
 
 // Routes a therapist may call; every other private route is for administrators.
 const THERAPIST = new Set([
-    'GET /api/auth/me', 'POST /api/auth/change-password',
+    'GET /api/auth/me', 'POST /api/auth/change-password', 'POST /api/auth/logout', 'POST /api/auth/logout-all',
+    'POST /api/auth/verify-mailbox', 'POST /api/auth/verify-mailbox/confirm',
     'GET /api/admin/billing/months', 'GET /api/admin/billing/weeks', 'GET /api/admin/billing/global',
     'GET /api/admin/billing/my-sessions', 'GET /api/admin/billing/monthly-sessions',
     'POST /api/admin/billing/sessions/:eventId/payment', 'POST /api/admin/billing/sessions/:eventId/price',
@@ -89,7 +102,7 @@ const routes = [];
 let server;
 let base;
 
-const token = (id, claims = {}, secret = process.env.JWT_SECRET) => jwt.sign({ userId: id, ...claims }, secret);
+const token = (id, claims = {}, secret = process.env.JWT_SECRET) => jwt.sign({ userId: id, sid: `s${id}`, ...claims }, secret);
 
 async function call(method, url, { bearer, body } = {}) {
     const response = await fetch(base + url.replace(/:[A-Za-z]+/g, '1'), {
@@ -117,7 +130,7 @@ before(async () => {
         }
     }
     // Same order as server.js.
-    for (const file of ['auth.js', 'admin.js', 'reminders.js', 'therapists.js', 'pricing.js', 'contact.js',
+    for (const file of ['auth.js', 'security.js', 'admin.js', 'reminders.js', 'therapists.js', 'pricing.js', 'contact.js',
         'workshops.js', 'contactMessages.js', 'posts.js', 'sync.js']) {
         app.use(MOUNTS[file], require(`./routes/${file}`));
     }
@@ -169,6 +182,27 @@ test('therapists and role-less accounts cannot reach administration, whatever th
     assert.deepEqual(failures, []);
 });
 
+test('a token without an open session is worthless, including every token issued before this release', async () => {
+    const legacy = jwt.sign({ userId: 1, role: 'admin' }, process.env.JWT_SECRET, { expiresIn: '1d' });
+    for (const bearer of [legacy, token(1, { sid: 'unknown' }), token(1, { sid: 's2' })]) {
+        assert.equal((await call('GET', '/api/auth/me', { bearer })).status, 401);
+        assert.equal((await call('GET', '/api/admin/expenses', { bearer })).status, 401);
+    }
+});
+
+test('critical security operations need a recently verified session', async () => {
+    const critical = routes.filter(([method, url]) => (url.startsWith('/api/admin/security/') && !url.includes('step-up')) ||
+        (method === 'DELETE' && /^\/api\/therapists\/:id\/(account|complete)$/.test(url)));
+    assert.equal(critical.length, 18);
+    for (const [method, url] of critical) {
+        statements.length = 0;
+        const result = await call(method, url, { bearer: token(1), body: { enabled: true } });
+        assert.equal(result.status, 403, `${method} ${url}`);
+        assert.match(result.text, /STEP_UP_REQUIRED/);
+        assert.equal(statements.some(sql => /^\s*(INSERT|UPDATE|DELETE)/i.test(sql)), false);
+    }
+});
+
 test('unpublished content needs an administrator', async () => {
     for (const url of ['/api/posts?admin=true', '/api/posts?admin=1', '/api/workshops?all=true']) {
         assert.equal((await call('GET', url)).status, 401, url);
@@ -195,7 +229,7 @@ test('an account without a role is never promoted at sign in', async () => {
     const result = await call('POST', '/api/auth/login', { body: { email: 'norole@example.test', password: PASSWORD } });
     const data = JSON.parse(result.text);
     assert.equal(data.user.role, null);
-    assert.equal(jwt.decode(data.token).role, null);
+    assert.equal(jwt.decode(data.token).role, undefined);
     assert.equal((await call('GET', '/api/admin/expenses', { bearer: data.token })).status, 403);
 });
 
@@ -209,6 +243,12 @@ test('user accounts need an explicit role and the role cannot be updated', async
         bearer: token(2), body: { currentPassword: PASSWORD, newPassword: 'another-local-password', role: 'admin' }
     });
     assert.equal(statements.some(sql => /UPDATE users SET[^]*role/i.test(sql)), false);
+});
+
+test('no account is created with a password chosen or mailed by the application', () => {
+    assert.equal(routes.some(([method, url]) => method === 'POST' && /\/account$/.test(url)), false);
+    const controller = readFileSync(path.join(__dirname, 'controllers/therapistController.js'), 'utf8');
+    assert.doesNotMatch(controller, /generatePassword|credentials/);
 });
 
 test('no privileged default or derivable password remains in the account code', () => {

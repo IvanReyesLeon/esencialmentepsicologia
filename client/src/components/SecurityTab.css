@@ -1,0 +1,154 @@
+.security-tab {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    color: #2d3748;
+    text-align: left;
+}
+
+.security-card {
+    background: #fff;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 16px;
+    margin-bottom: 8px;
+}
+
+.security-card h3,
+.security-user h4 {
+    margin: 0 0 8px;
+}
+
+.security-inline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.security-inline p {
+    flex-basis: 100%;
+    margin: 0;
+}
+
+.security-inline input {
+    padding: 8px 10px;
+    border: 1px solid #cbd5e0;
+    border-radius: 8px;
+    font: inherit;
+}
+
+.security-button {
+    margin: 4px 8px 4px 0;
+    padding: 8px 14px;
+    border: 1px solid #4a5568;
+    border-radius: 8px;
+    background: #fff;
+    color: #2d3748;
+    font: inherit;
+    font-size: 0.9rem;
+    cursor: pointer;
+}
+
+.security-button.danger {
+    border-color: #c62828;
+    color: #c62828;
+}
+
+.security-button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.security-user {
+    border-top: 1px solid #edf2f7;
+    padding: 12px 0;
+}
+
+.security-user.inactive {
+    opacity: 0.6;
+}
+
+.security-user h4 {
+    overflow-wrap: anywhere;
+}
+
+.security-user small {
+    font-weight: 400;
+    color: #718096;
+}
+
+.security-user dl {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 8px;
+    margin: 0 0 8px;
+}
+
+.security-user dt {
+    font-size: 0.75rem;
+    color: #718096;
+}
+
+.security-user dd {
+    margin: 0;
+    font-size: 0.9rem;
+}
+
+.security-card ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.security-card li {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0;
+    font-size: 0.9rem;
+}
+
+.security-error {
+    color: #c62828;
+    margin: 0;
+}
+
+.security-notice,
+.security-verified {
+    margin: 0;
+    padding: 10px 14px;
+    border-radius: 8px;
+    background: #e6fffa;
+    color: #234e52;
+    overflow-wrap: anywhere;
+}
+
+.security-address {
+    flex-basis: 100%;
+}
+
+.security-address label {
+    flex-basis: 100%;
+}
+
+.security-address input {
+    flex: 1 1 220px;
+    min-width: 0;
+}
+
+.security-inline label {
+    overflow-wrap: anywhere;
+}
+
+#invitation-hours {
+    width: 5.5rem;
+}
+
+.security-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+}

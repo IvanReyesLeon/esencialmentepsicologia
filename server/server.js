@@ -17,6 +17,8 @@ const { getSitemap } = require('./controllers/sitemapController');
 const adminRoutes = require('./routes/admin');
 const reminderRoutes = require('./routes/reminders');
 const syncRoutes = require('./routes/sync');
+const securityRoutes = require('./routes/security');
+const { accessLog, startPurgeJob } = require('./middleware/accessLog');
 const { startReminderJob } = require('./services/reminderService');
 const { startWeeklyReminderJob } = require('./services/weeklyReminderService');
 
@@ -52,6 +54,18 @@ startWeeklyReminderJob();
 })();
 
 const app = express();
+// Behind Vercel and Render: the client address travels in X-Forwarded-For.
+app.set('trust proxy', true);
+
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'strict-origin-when-cross-origin'
+  });
+  next();
+});
 
 // --- CORS: permite tu front en Vercel (y local) ---
 const defaultOrigins = [
@@ -84,6 +98,8 @@ app.use(cors({
 app.options('*', cors());
 
 app.use(express.json());
+app.use(accessLog);
+startPurgeJob();
 if (process.env.NODE_ENV !== 'production') app.use(morgan('dev'));
 
 // Static files for uploaded therapist photos
@@ -107,6 +123,7 @@ pool.query('SELECT NOW()', (err, res) => {
 
 // --- Rutas ---
 app.use('/api/auth', authRoutes);
+app.use('/api/admin/security', securityRoutes);
 app.use('/api/admin', adminRoutes); // New Admin Routes (Billing, Users)
 app.use('/api/admin/reminders', reminderRoutes); // Reminder queue admin routes
 app.use('/api/therapists', therapistRoutes);

@@ -1,101 +1,89 @@
-const jwt = require('jsonwebtoken');
-const {
-  findUserByEmail,
-  findUserById,
-  verifyPassword,
-  updateUser
-} = require('../models/userQueries');
+const accounts = require('../services/security/accounts');
+const { SecurityError, audit, publicUser, revokeAccount, revokeSession, transaction } = require('../services/security/store');
 
-// @desc    Authenticate user & get token
-// @route   POST /api/auth/login
-// @access  Public
-exports.login = async (req, res) => {
+// Answers of this API are never cached, and unexpected errors never echo their content.
+const handle = (work, fallback) => async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   try {
-    const { email, password } = req.body;
-
-    // Check if user exists and is active
-    const user = await findUserByEmail(email);
-    if (!user || !user.is_active) {
-      return res.status(400).json({ message: 'Invalid credentials' });
-    }
-
-    // Check password
-    const isMatch = await verifyPassword(password, user.password);
-    if (!isMatch) {
-      return res.status(400).json({ message: 'Invalid credentials' });
-    }
-
-    // Create token
-    const payload = {
-      userId: user.id,
-      role: user.role,
-      therapistId: user.therapist_id
-    };
-
-    const token = jwt.sign(payload, process.env.JWT_SECRET, { expiresIn: '1d' });
-
-    res.json({
-      token,
-      user: {
-        id: user.id,
-        username: user.username,
-        email: user.email,
-        role: user.role,
-        therapist_id: user.therapist_id
-      }
-    });
+    const body = await work(req, res);
+    res.json(body ?? { ok: true });
   } catch (error) {
-    console.error('Login error:', error);
-    res.status(500).json({ message: 'Server error during login' });
+    if (error instanceof SecurityError) {
+      return res.status(error.status).json({ message: error.message, code: error.code });
+    }
+    console.error(`${fallback}:`, error.message);
+    res.status(500).json({ message: fallback });
   }
 };
 
-// @desc    Get current user
-// @route   GET /api/auth/me
-// @access  Private
-exports.getMe = async (req, res) => {
-  try {
-    const user = await findUserById(req.user.id);
-    if (!user) {
-      return res.status(404).json({ message: 'User not found' });
-    }
+// Public: password, then (when required) email code, then (when required) a new password.
+exports.login = handle(
+  req => accounts.login(req, req.body?.email, req.body?.password),
+  'Error al iniciar sesión');
 
-    // Remove password from response
-    const { password, ...userWithoutPassword } = user;
+exports.verifyCode = handle(
+  (req, res) => accounts.verifyLoginCode(req, res, req.body?.challenge, req.body?.code, req.body?.remember),
+  'Error al verificar el código');
 
-    res.json(userWithoutPassword);
-  } catch (error) {
-    console.error('Get me error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
-};
+exports.resendCode = handle(
+  req => accounts.resendCode(req, req.body?.challenge),
+  'Error al reenviar el código');
 
-// @desc    Change password
-// @route   POST /api/auth/change-password
-// @access  Private
-exports.changePassword = async (req, res) => {
-  try {
-    const { currentPassword, newPassword } = req.body;
-    const userId = req.user.id;
+exports.setPassword = handle(
+  (req, res) => accounts.setRequiredPassword(req, res, req.body?.challenge, req.body?.newPassword, req.body?.remember),
+  'Error al guardar la contraseña');
 
-    // Get user
-    const user = await findUserById(userId);
-    if (!user) {
-      return res.status(404).json({ message: 'User not found' });
-    }
+exports.startRecovery = handle(req => accounts.startRecovery(req, req.body?.email), 'Error al iniciar la recuperación');
 
-    // Verify current password
-    const isMatch = await verifyPassword(currentPassword, user.password);
-    if (!isMatch) {
-      return res.status(400).json({ message: 'Contraseña actual incorrecta' });
-    }
+exports.verifyRecoveryCode = handle(
+  req => accounts.verifyRecoveryCode(req, req.body?.challenge, req.body?.code),
+  'Error al verificar el código');
 
-    // Update password
-    await updateUser(userId, { password: newPassword });
+exports.confirmEmail = handle(
+  req => accounts.confirmAddressByLink(req, req.body?.token),
+  'Error al confirmar el correo');
 
-    res.json({ message: 'Contraseña actualizada correctamente' });
-  } catch (error) {
-    console.error('Change password error:', error);
-    res.status(500).json({ message: 'Error al cambiar la contraseña' });
-  }
-};
+exports.describeInvitation = handle(
+  req => accounts.describeInvitation(req, req.body?.token),
+  'Error al comprobar la invitación');
+
+exports.activate = handle(
+  (req, res) => accounts.activate(req, res, req.body?.token, req.body?.password, req.body?.remember),
+  'Error al activar la cuenta');
+
+// Signed in.
+exports.getMe = handle(req => ({
+  ...publicUser(req.user),
+  security_email: req.user.security_email,
+  security_email_confirmed: Boolean(req.user.security_email_confirmed_at),
+  security_email_verified_at: req.user.security_email_verified_at,
+  password_changed_at: req.user.password_changed_at
+}), 'Error al cargar la cuenta');
+
+exports.changePassword = handle(
+  async (req, res) => ({
+    message: 'Contraseña actualizada correctamente',
+    ...await accounts.changeOwnPassword(req, res, req.body?.currentPassword, req.body?.newPassword)
+  }),
+  'Error al cambiar la contraseña');
+
+exports.logout = handle(async req => {
+  await revokeSession(req.user.auth_session_id, 'logout');
+  await audit('logout', { req, actor: req.user.id, target: req.user.id });
+}, 'Error al cerrar la sesión');
+
+exports.logoutAll = handle(async (req, res) => {
+  await transaction(async client => {
+    await revokeAccount(req.user.id, 'closed_by_user', client);
+    await audit('sessions_closed', { req, actor: req.user.id, target: req.user.id, queryable: client });
+  });
+  res.clearCookie(accounts.deviceCookie(req.user.id), accounts.cookieOptions);
+}, 'Error al cerrar las sesiones');
+
+exports.startMailboxCheck = handle(req => accounts.startMailboxCheck(req), 'Error al enviar el código');
+
+exports.verifyMailbox = handle(
+  req => accounts.verifyMailbox(req, req.body?.challenge, req.body?.code),
+  'Error al verificar el correo');
+
+exports.handle = handle;

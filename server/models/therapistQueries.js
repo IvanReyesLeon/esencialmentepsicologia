@@ -430,7 +430,7 @@ const createAccountForExistingTherapist = async (therapistId, userData) => {
             INSERT INTO users(username, email, password, role, is_active, therapist_id)
         VALUES($1, $2, $3, $4, true, $5)
             `, [
-            generateSlug(therapist.full_name).replace(/-/g, ''),
+            userData.username || generateSlug(therapist.full_name).replace(/-/g, ''),
             userData.email,
             hashedPassword,
             'therapist',

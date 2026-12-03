@@ -26,6 +26,12 @@
     "eject": "react-scripts eject",
     "postbuild": "node prerender.mjs"
   },
+  "jest": {
+    "moduleNameMapper": {
+      "^axios$": "<rootDir>/node_modules/axios/dist/node/axios.cjs",
+      "^sileo/styles\\.css$":"<rootDir>/node_modules/sileo/dist/styles.css"
+    }
+  },
   "eslintConfig": {
     "extends": [
       "react-app",

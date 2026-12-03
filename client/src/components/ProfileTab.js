@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
-import { API_ROOT } from '../services/api';
+import { API_ROOT, authAPI, storeSession, clearSession } from '../services/api';
+import AccountSecurity from './AccountSecurity';
 import './ProfileTab.css';
 
 const API_URL = `${API_ROOT}/api`;
@@ -132,35 +133,36 @@ const ProfileTab = ({ user, onLogout }) => {
             setMessage('❌ Las contraseñas no coinciden');
             return;
         }
+        if (passwordData.newPassword.length < 14) {
+            setMessage('❌ La contraseña nueva necesita 14 caracteres como mínimo');
+            return;
+        }
 
         try {
             setLoading(true);
             setMessage('');
-            const token = localStorage.getItem('token');
-            const res = await fetch(`${API_URL}/auth/change-password`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${token}`
-                },
-                body: JSON.stringify({
-                    currentPassword: passwordData.currentPassword,
-                    newPassword: passwordData.newPassword
-                })
+            const { data } = await authAPI.changePassword({
+                currentPassword: passwordData.currentPassword,
+                newPassword: passwordData.newPassword
             });
-
-            if (res.ok) {
-                setMessage('✅ Contraseña cambiada correctamente');
-                setPasswordData({ currentPassword: '', newPassword: '', confirmPassword: '' });
-                setTimeout(() => setMessage(''), 3000);
-            } else {
-                const data = await res.json();
-                setMessage(`❌ ${data.message || 'Error al cambiar contraseña'}`);
-            }
+            // The old session ended with the old password.
+            storeSession(data);
+            setMessage('✅ Contraseña cambiada. Se han cerrado las demás sesiones y dispositivos.');
+            setPasswordData({ currentPassword: '', newPassword: '', confirmPassword: '' });
         } catch (error) {
-            setMessage('❌ Error al cambiar contraseña');
+            setMessage(`❌ ${error.response?.data?.message || 'Error al cambiar la contraseña'}`);
         } finally {
             setLoading(false);
+        }
+    };
+
+    const logoutEverywhere = async () => {
+        try {
+            await authAPI.logoutAll();
+            clearSession();
+            window.location.assign('/admin');
+        } catch (error) {
+            setMessage(`❌ ${error.response?.data?.message || 'No se han podido cerrar las sesiones'}`);
         }
     };
 
@@ -319,12 +321,16 @@ const ProfileTab = ({ user, onLogout }) => {
                     <h2>Seguridad</h2>
 
                     <div className="profile-form">
+                        <AccountSecurity onLogoutEverywhere={logoutEverywhere} />
+
                         <h3>Cambiar Contraseña</h3>
+                        <p>Mínimo 14 caracteres. Una frase larga es más fácil de recordar.</p>
 
                         <div className="form-group">
                             <label>Contraseña Actual</label>
                             <input
                                 type="password"
+                                autoComplete="current-password"
                                 value={passwordData.currentPassword}
                                 onChange={(e) => setPasswordData(prev => ({ ...prev, currentPassword: e.target.value }))}
                             />
@@ -334,6 +340,8 @@ const ProfileTab = ({ user, onLogout }) => {
                             <label>Nueva Contraseña</label>
                             <input
                                 type="password"
+                                autoComplete="new-password"
+                                minLength={14}
                                 value={passwordData.newPassword}
                                 onChange={(e) => setPasswordData(prev => ({ ...prev, newPassword: e.target.value }))}
                             />
@@ -343,6 +351,8 @@ const ProfileTab = ({ user, onLogout }) => {
                             <label>Confirmar Nueva Contraseña</label>
                             <input
                                 type="password"
+                                autoComplete="new-password"
+                                minLength={14}
                                 value={passwordData.confirmPassword}
                                 onChange={(e) => setPasswordData(prev => ({ ...prev, confirmPassword: e.target.value }))}
                             />

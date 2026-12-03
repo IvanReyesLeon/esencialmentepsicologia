@@ -130,3 +130,45 @@
     padding: 1rem;
   }
 }
+.admin-login .login-help {
+  overflow-wrap: anywhere;
+  margin: 0 0 1.25rem;
+  color: #4a5568;
+  font-size: 0.95rem;
+}
+
+.admin-login .login-code {
+  letter-spacing: 0.4em;
+  font-size: 1.4rem;
+  text-align: center;
+}
+
+.admin-login .login-remember {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 1.25rem;
+  color: #2d3748;
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+.admin-login .login-links {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-top: 1rem;
+}
+
+.admin-login .login-links a {
+  color: #4c51bf;
+}
+
+.admin-login .login-links button {
+  border: 0;
+  background: none;
+  padding: 0.25rem 0;
+  color: #4c51bf;
+  text-decoration: underline;
+  cursor: pointer;
+}

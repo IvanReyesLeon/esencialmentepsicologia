@@ -1,5 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { therapistAPI } from '../services/api';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { securityAPI, therapistAPI } from '../services/api';
+import StepUp, { stillVerified } from './StepUp';
 import './AddTherapistModal.css';
 
 // Colores predefinidos para el calendario (Google Calendar)
@@ -17,289 +18,185 @@ const CALENDAR_COLORS = [
     { id: 11, name: 'Tomate', hex: '#D50000' },
 ];
 
-// Helper: Generate internal email from full name
-const generateInternalEmail = (fullName) => {
-    if (!fullName.trim()) return '';
-    return fullName
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z\s]/g, '')
-        .trim()
-        .replace(/\s+/g, '.')
-        + '@esencialmentepsicologia.com';
+const suggestLogin = fullName => {
+    const local = fullName.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+        .replace(/[^a-z\s]/g, '').trim().replace(/\s+/g, '.');
+    return local ? `${local}@esencialmentepsicologia.com` : '';
 };
 
-// Helper: Generate password from first name
-const generatePassword = (fullName) => {
-    if (!fullName.trim()) return '';
-    const firstName = fullName.split(' ')[0].toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '');
-    return firstName + '123';
+const EMPTY = {
+    role: 'therapist', mode: 'new', therapistId: '', name: '', loginEmail: '', securityEmail: '',
+    calendarColorId: '', calendarAlias: ''
 };
 
+/** Invites a new account. No password is chosen or sent by anyone but its owner. */
 const AddTherapistModal = ({ isOpen, onClose, onSuccess }) => {
-    const [mode, setMode] = useState('existing'); // 'existing' or 'new'
-    const [therapistsWithoutAccount, setTherapistsWithoutAccount] = useState([]);
-    const [selectedTherapistId, setSelectedTherapistId] = useState('');
-    const [formData, setFormData] = useState({
-        full_name: '',
-        personal_email: '',
-        calendar_color_id: '',
-        calendar_alias: ''
-    });
-    const [loading, setLoading] = useState(false);
-    const [loadingTherapists, setLoadingTherapists] = useState(false);
-    const [error, setError] = useState('');
-    const [success, setSuccess] = useState('');
+    const [form, setForm] = useState(EMPTY);
+    const [loginEdited, setLoginEdited] = useState(false);
+    const [profiles, setProfiles] = useState([]);
     const [usedColors, setUsedColors] = useState([]);
+    const [verifiedUntil, setVerifiedUntil] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const [result, setResult] = useState(null);
 
-    // Fetch therapists without account and used colors when modal opens
+    const checkIdentity = useCallback(() => securityAPI.overview()
+        .then(({ data }) => setVerifiedUntil(stillVerified(data.elevatedUntil)))
+        .catch(failure => setError(failure.response?.data?.message || 'No se ha podido comprobar la sesión.')), []);
+
     useEffect(() => {
-        if (isOpen) {
-            setLoadingTherapists(true);
-            Promise.all([
-                therapistAPI.getWithoutAccount(),
-                therapistAPI.getUsedColors()
-            ])
-                .then(([therapistsRes, colorsRes]) => {
-                    setTherapistsWithoutAccount(therapistsRes.data);
-                    setUsedColors(colorsRes.data);
-                })
-                .catch(err => console.error('Error fetching data:', err))
-                .finally(() => setLoadingTherapists(false));
-        }
-    }, [isOpen]);
-
-    // Get selected therapist name for credential preview
-    const selectedTherapist = useMemo(() => {
-        return therapistsWithoutAccount.find(t => t.id === parseInt(selectedTherapistId));
-    }, [therapistsWithoutAccount, selectedTherapistId]);
-
-    // Preview name for credential generation
-    const previewName = mode === 'existing'
-        ? (selectedTherapist?.full_name || '')
-        : formData.full_name;
-
-    const generatedEmail = useMemo(() => generateInternalEmail(previewName), [previewName]);
-    const generatedPassword = useMemo(() => generatePassword(previewName), [previewName]);
-
-    // Filter available colors
-    const availableColors = useMemo(() => {
-        return CALENDAR_COLORS.filter(color => !usedColors.includes(color.id));
-    }, [usedColors]);
-
-    const handleChange = (e) => {
-        const { name, value } = e.target;
-        setFormData(prev => ({ ...prev, [name]: value }));
+        if (!isOpen) return;
+        setForm(EMPTY);
+        setLoginEdited(false);
         setError('');
-        setSuccess('');
-    };
+        setResult(null);
+        checkIdentity();
+        Promise.all([therapistAPI.getWithoutAccount(), therapistAPI.getUsedColors()])
+            .then(([free, colours]) => {
+                setProfiles(free.data);
+                setUsedColors(colours.data);
+            })
+            .catch(() => setError('No se han podido cargar los perfiles.'));
+    }, [isOpen, checkIdentity]);
 
-    const handleSubmit = async (e) => {
-        e.preventDefault();
-        setLoading(true);
-        setError('');
-        setSuccess('');
-
-        try {
-            if (mode === 'existing') {
-                // Create account for existing therapist
-                if (!selectedTherapistId) {
-                    setError('Selecciona un terapeuta');
-                    setLoading(false);
-                    return;
-                }
-                await therapistAPI.createAccountForExisting(selectedTherapistId, {
-                    personal_email: formData.personal_email
-                });
-                setSuccess(`✅ Cuenta creada para ${selectedTherapist?.full_name}. Se ha enviado email de bienvenida.`);
-            } else {
-                // Create new therapist (billing only)
-                await therapistAPI.createAccount({
-                    full_name: formData.full_name,
-                    personal_email: formData.personal_email,
-                    calendar_color_id: formData.calendar_color_id,
-                    calendar_alias: formData.calendar_alias // Nuevo
-                });
-                setSuccess(`✅ Terapeuta "${formData.full_name}" creado (solo facturación). Se ha enviado email de bienvenida.`);
-            }
-
-            // Reset form after short delay to show success
-            setTimeout(() => {
-                onSuccess?.();
-                onClose();
-                resetForm();
-            }, 2000);
-        } catch (err) {
-            console.error('Error:', err);
-            setError(err.response?.data?.message || 'Error al crear la cuenta');
-        } finally {
-            setLoading(false);
-        }
-    };
-
-    const resetForm = () => {
-        setMode('existing');
-        setSelectedTherapistId('');
-        setFormData({ full_name: '', personal_email: '', calendar_color_id: '', calendar_alias: '' });
-        setError('');
-        setSuccess('');
-    };
-
-    const handleClose = () => {
-        resetForm();
-        onClose();
-    };
+    const availableColors = useMemo(() => CALENDAR_COLORS.filter(color => !usedColors.includes(color.id)), [usedColors]);
 
     if (!isOpen) return null;
 
+    const collaborator = form.role === 'therapist';
+    const change = (field, value) => {
+        setError('');
+        setForm(current => {
+            const next = { ...current, [field]: value };
+            if (field === 'therapistId') {
+                next.name = profiles.find(profile => profile.id === Number(value))?.full_name || '';
+            }
+            if (!loginEdited && (field === 'name' || field === 'therapistId')) next.loginEmail = suggestLogin(next.name);
+            return next;
+        });
+    };
+
+    const submit = async event => {
+        event.preventDefault();
+        setBusy(true);
+        setError('');
+        const body = {
+            name: form.name, loginEmail: form.loginEmail, securityEmail: form.securityEmail, role: form.role
+        };
+        if (collaborator && form.mode === 'existing') body.therapistId = Number(form.therapistId);
+        if (collaborator && form.mode === 'new') {
+            body.therapist = { calendarAlias: form.calendarAlias, calendarColorId: form.calendarColorId };
+        }
+        try {
+            const { data } = await securityAPI.invite(body);
+            setResult(data);
+            onSuccess?.();
+        } catch (failure) {
+            if (failure.response?.data?.code === 'STEP_UP_REQUIRED') setVerifiedUntil(null);
+            setError(failure.response?.data?.message || 'No se ha podido crear la cuenta.');
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    const field = (name, label, props = {}, help) => (
+        <div className="form-group">
+            <label htmlFor={`invite-${name}`}>{label}</label>
+            <input id={`invite-${name}`} value={form[name]} onChange={event => {
+                if (name === 'loginEmail') setLoginEdited(true);
+                change(name, event.target.value);
+            }} {...props} />
+            {help && <small>{help}</small>}
+        </div>
+    );
+
     return (
-        <div className="modal-overlay" onClick={handleClose}>
-            <div className="modal-content add-therapist-modal" onClick={e => e.stopPropagation()}>
+        <div className="modal-overlay" onClick={onClose}>
+            <div className="modal-content add-therapist-modal" role="dialog" aria-modal="true" aria-label="Invitar usuario"
+                onClick={event => event.stopPropagation()}>
                 <div className="modal-header">
-                    <h2>Añadir terapeuta al sistema de facturación</h2>
-                    <button className="modal-close" onClick={handleClose}>×</button>
+                    <h2>Invitar usuario</h2>
+                    <button type="button" className="modal-close" aria-label="Cerrar" onClick={onClose}>×</button>
                 </div>
 
-                {/* Mode selector */}
-                <div className="mode-selector">
-                    <label className={`mode-option ${mode === 'existing' ? 'selected' : ''}`}>
-                        <input
-                            type="radio"
-                            name="mode"
-                            value="existing"
-                            checked={mode === 'existing'}
-                            onChange={() => setMode('existing')}
-                        />
-                        <span>Terapeuta existente (ya en web)</span>
-                    </label>
-                    <label className={`mode-option ${mode === 'new' ? 'selected' : ''}`}>
-                        <input
-                            type="radio"
-                            name="mode"
-                            value="new"
-                            checked={mode === 'new'}
-                            onChange={() => setMode('new')}
-                        />
-                        <span>Nuevo (solo facturación)</span>
-                    </label>
-                </div>
-
-                <form onSubmit={handleSubmit}>
-                    {mode === 'existing' ? (
-                        /* EXISTING THERAPIST MODE */
-                        <div className="form-group">
-                            <label htmlFor="therapist">Selecciona terapeuta *</label>
-                            {loadingTherapists ? (
-                                <p className="loading-text">Cargando terapeutas...</p>
-                            ) : therapistsWithoutAccount.length === 0 ? (
-                                <p className="no-data-text">Todos los terapeutas ya tienen cuenta</p>
-                            ) : (
-                                <select
-                                    id="therapist"
-                                    value={selectedTherapistId}
-                                    onChange={(e) => setSelectedTherapistId(e.target.value)}
-                                    required
-                                >
-                                    <option value="">-- Selecciona --</option>
-                                    {therapistsWithoutAccount.map(t => (
-                                        <option key={t.id} value={t.id}>
-                                            {t.full_name} {t.is_active ? '(en web)' : '(oculto)'}
-                                        </option>
-                                    ))}
+                {result ? (
+                    <div>
+                        <div className={result.sent ? 'success-message' : 'error-message'} role="status">
+                            {result.sent
+                                ? `Invitación enviada a ${form.securityEmail}. La cuenta queda pendiente hasta que la active.`
+                                : 'La cuenta se ha creado, pero el correo no ha salido. Reenvía la invitación desde Seguridad.'}
+                        </div>
+                        <div className="modal-actions">
+                            <button type="button" className="btn btn-primary" onClick={onClose}>Cerrar</button>
+                        </div>
+                    </div>
+                ) : (
+                    <>
+                        {!verifiedUntil && <StepUp until={null} onVerified={checkIdentity} />}
+                        <form onSubmit={submit}>
+                            <div className="form-group">
+                                <label htmlFor="invite-role">Rol *</label>
+                                <select id="invite-role" value={form.role} onChange={event => change('role', event.target.value)}>
+                                    <option value="therapist">Terapeuta</option>
+                                    <option value="admin">Administración (acceso completo)</option>
                                 </select>
-                            )}
-                        </div>
-                    ) : (
-                        /* NEW THERAPIST MODE */
-                        <>
-                            <div className="form-group">
-                                <label htmlFor="full_name">Nombre completo *</label>
-                                <input
-                                    type="text"
-                                    id="full_name"
-                                    name="full_name"
-                                    value={formData.full_name}
-                                    onChange={handleChange}
-                                    placeholder="Ej: María García López"
-                                    required
-                                />
                             </div>
 
-                            <div className="form-group">
-                                <label htmlFor="calendar_alias">Etiqueta calendario (para detectar sesiones /nombre/)</label>
-                                <input
-                                    type="text"
-                                    id="calendar_alias"
-                                    name="calendar_alias"
-                                    value={formData.calendar_alias}
-                                    onChange={handleChange}
-                                    placeholder="Ej: mariana (para /mariana/)"
-                                />
-                                <small style={{ display: 'block', marginTop: '4px', color: '#666' }}>
-                                    Si lo dejas vacío, se usará el primer nombre.
-                                </small>
-                            </div>
-
-                            <div className="form-group">
-                                <label>Color del calendario</label>
-                                {availableColors.length > 0 ? (
-                                    <div className="color-picker">
-                                        {availableColors.map(color => (
-                                            <button
-                                                key={color.id}
-                                                type="button"
-                                                className={`color-option ${formData.calendar_color_id === String(color.id) ? 'selected' : ''}`}
-                                                style={{ backgroundColor: color.hex }}
-                                                onClick={() => setFormData(prev => ({ ...prev, calendar_color_id: String(color.id) }))}
-                                                title={color.name}
-                                            />
+                            {collaborator && (
+                                <div className="form-group">
+                                    <label htmlFor="invite-profile">Perfil de terapeuta *</label>
+                                    <select id="invite-profile" value={form.mode === 'new' ? '' : form.therapistId}
+                                        onChange={event => {
+                                            const value = event.target.value;
+                                            change('mode', value ? 'existing' : 'new');
+                                            change('therapistId', value);
+                                        }}>
+                                        <option value="">Crear un perfil nuevo (oculto en la web)</option>
+                                        {profiles.map(profile => (
+                                            <option key={profile.id} value={profile.id}>
+                                                {profile.full_name} {profile.is_active ? '(en la web)' : '(oculto)'}
+                                            </option>
                                         ))}
+                                    </select>
+                                </div>
+                            )}
+
+                            {field('name', 'Nombre completo *', { required: true, maxLength: 90, autoComplete: 'off' })}
+                            {field('loginEmail', 'Identificador de acceso *', { type: 'email', required: true, autoComplete: 'off' },
+                                'Con este correo iniciará sesión.')}
+                            {field('securityEmail', 'Correo personal de seguridad *', { type: 'email', required: true, autoComplete: 'off' },
+                                'Aquí recibirá la invitación y los códigos. Compruébalo con la persona antes de enviarlo.')}
+
+                            {collaborator && form.mode === 'new' && (
+                                <>
+                                    {field('calendarAlias', 'Etiqueta de calendario', { maxLength: 40 },
+                                        'Para detectar sesiones /nombre/. Si se deja vacía se usa el primer nombre.')}
+                                    <div className="form-group">
+                                        <span>Color del calendario</span>
+                                        <div className="color-picker">
+                                            {availableColors.map(color => (
+                                                <button key={color.id} type="button" title={color.name} aria-label={color.name}
+                                                    aria-pressed={form.calendarColorId === String(color.id)}
+                                                    className={`color-option ${form.calendarColorId === String(color.id) ? 'selected' : ''}`}
+                                                    style={{ backgroundColor: color.hex }}
+                                                    onClick={() => change('calendarColorId', String(color.id))} />
+                                            ))}
+                                        </div>
                                     </div>
-                                ) : (
-                                    <p className="no-data-text">Todos los colores están en uso</p>
-                                )}
+                                </>
+                            )}
+
+                            {error && <div className="error-message" role="alert">{error}</div>}
+
+                            <div className="modal-actions">
+                                <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>Cancelar</button>
+                                <button type="submit" className="btn btn-primary" disabled={busy || !verifiedUntil}>
+                                    {busy ? 'Enviando...' : 'Crear y enviar invitación'}
+                                </button>
                             </div>
-                        </>
-                    )}
-
-                    {/* Credentials preview */}
-                    {previewName.trim() && (
-                        <div className="generated-credentials">
-                            <p><strong>📧 Email de acceso:</strong> {generatedEmail}</p>
-                            <p><strong>🔑 Contraseña:</strong> {generatedPassword}</p>
-                            <small>Se enviarán automáticamente al email personal</small>
-                        </div>
-                    )}
-
-                    {/* Personal email (always shown) */}
-                    <div className="form-group">
-                        <label htmlFor="personal_email">Email personal (para enviar credenciales) *</label>
-                        <input
-                            type="email"
-                            id="personal_email"
-                            name="personal_email"
-                            value={formData.personal_email}
-                            onChange={handleChange}
-                            placeholder="Ej: maria.personal@gmail.com"
-                            required
-                        />
-                    </div>
-
-                    {error && <div className="error-message">{error}</div>}
-                    {success && <div className="success-message">{success}</div>}
-
-                    <div className="modal-actions">
-                        <button type="button" className="btn btn-secondary" onClick={handleClose} disabled={loading}>
-                            Cancelar
-                        </button>
-                        <button type="submit" className="btn btn-primary" disabled={loading || (mode === 'existing' && therapistsWithoutAccount.length === 0)}>
-                            {loading ? 'Creando...' : 'Crear Cuenta'}
-                        </button>
-                    </div>
-                </form>
+                        </form>
+                    </>
+                )}
             </div>
         </div>
     );

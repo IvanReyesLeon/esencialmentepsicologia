@@ -99,7 +99,7 @@ const syncCalendarToQueue = async () => {
 
             // Debug: Log the raw calendar datetime
             const rawDatetime = event.start.dateTime || event.start.date;
-            console.log(`📅 Calendar event raw datetime: ${rawDatetime} for ${patientEmail}`);
+            console.log(`📅 Calendar event raw datetime: ${rawDatetime}`);
 
             const sessionDatetime = new Date(rawDatetime);
             console.log(`📅 Parsed as Date object: ${sessionDatetime.toISOString()}`);
@@ -121,7 +121,7 @@ const syncCalendarToQueue = async () => {
                 `, [event.id, patientEmail, sessionDatetime, scheduledSendAt, therapistName]);
 
                 if (result.rows.length > 0) {
-                    console.log(`✅ Added to queue: ${patientEmail} for session on ${sessionDatetime.toISOString()}`);
+                    console.log(`✅ Added to queue: session on ${sessionDatetime.toISOString()}`);
                     addedCount++;
                 } else {
                     skippedCount++;
@@ -336,7 +336,7 @@ const processPendingReminders = async () => {
 
             // Skip if session has already passed
             if (sessionDatetime < now) {
-                console.log(`⏭️ Skipping reminder for ${reminder.patient_email} - session already passed`);
+                console.log(`⏭️ Skipping reminder for reminder ${reminder.id} - session already passed`);
                 await pool.query(`
                     UPDATE reminder_queue 
                     SET status = 'failed', sent_at = NOW() 
@@ -357,7 +357,7 @@ const processPendingReminders = async () => {
                     await pool.query(`
                         UPDATE reminder_queue SET status = 'sent', sent_at = NOW() WHERE id = $1
                     `, [reminder.id]);
-                    console.log(`⏭️ Already sent (legacy) to ${reminder.patient_email}`);
+                    console.log(`⏭️ Already sent (legacy) for reminder ${reminder.id}`);
                     continue;
                 }
 
@@ -373,14 +373,14 @@ const processPendingReminders = async () => {
                 });
 
                 if (error) {
-                    console.error(`❌ Error sending to ${reminder.patient_email}:`, error);
+                    console.error(`❌ Error sending reminder ${reminder.id}:`, error.name || 'error');
                     await pool.query(`
                         UPDATE reminder_queue SET status = 'failed' WHERE id = $1
                     `, [reminder.id]);
                     continue;
                 }
 
-                console.log(`✅ Reminder sent to ${reminder.patient_email} for session on ${sessionDatetime.toISOString()}`);
+                console.log(`✅ Reminder sent for reminder ${reminder.id} for session on ${sessionDatetime.toISOString()}`);
 
                 // Update queue status and save the email HTML
                 await pool.query(`
@@ -394,7 +394,7 @@ const processPendingReminders = async () => {
                 );
 
             } catch (sendError) {
-                console.error(`❌ Exception sending email to ${reminder.patient_email}:`, sendError);
+                console.error(`❌ Exception sending email for reminder ${reminder.id}:`, sendError.name || 'error');
                 await pool.query(`
                     UPDATE reminder_queue SET status = 'failed' WHERE id = $1
                 `, [reminder.id]);

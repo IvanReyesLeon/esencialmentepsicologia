@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { therapistAPI, pricingAPI, workshopAPI } from '../services/api';
+import { therapistAPI, pricingAPI, workshopAPI, authAPI, clearSession } from '../services/api';
+import SecurityTab from '../components/SecurityTab';
 import TherapistsTab from '../components/TherapistsTab';
 import PricingTab from '../components/PricingTab';
 import WorkshopsTab from '../components/WorkshopsTab';
@@ -54,6 +55,8 @@ const AdminDashboard = () => {
         return;
       }
       setUser(parsedUser);
+      // The server decides whether the stored session is still open.
+      authAPI.getMe().catch(() => {});
     } catch (error) {
       navigate('/admin');
     }
@@ -91,9 +94,10 @@ const AdminDashboard = () => {
     }
   }, [user, fetchData]);
 
-  const handleLogout = () => {
-    localStorage.removeItem('token');
-    localStorage.removeItem('user');
+  const handleLogout = async () => {
+    // Close the session on the server; leave even if it cannot be reached.
+    await authAPI.logout().catch(() => {});
+    clearSession();
     navigate('/admin');
   };
 
@@ -123,6 +127,13 @@ const AdminDashboard = () => {
       {/* Admin Only Sections */}
       {user.role === 'admin' && (
         <>
+          <HubCard
+            title="Seguridad"
+            icon="🔐"
+            color="#C62828"
+            description="Accesos, sesiones y dispositivos"
+            onClick={() => setActiveTab('security')}
+          />
           <HubCard
             title="Pacientes"
             icon="👥"
@@ -267,6 +278,7 @@ const AdminDashboard = () => {
             {activeTab === 'expenses' && <ExpensesTab user={user} />}
             {activeTab === 'patients' && <PatientsTab user={user} />}
             {activeTab === 'reminders' && <RemindersTab />}
+            {activeTab === 'security' && user.role === 'admin' && <SecurityTab />}
             {activeTab === 'profile' && <ProfileTab user={user} onLogout={handleLogout} />}
           </ErrorBoundary>
         </div>
@@ -302,6 +314,7 @@ const getTitle = (tab) => {
     case 'patients': return 'Gestión de Pacientes';
     case 'reminders': return 'Cola de Recordatorios';
     case 'profile': return 'Mi Cuenta';
+    case 'security': return 'Seguridad de accesos';
     default: return 'Panel';
   }
 };

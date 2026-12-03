@@ -10,7 +10,7 @@ const createUser = async (username, email, password, role) => {
     if (!ROLES.includes(role)) throw new Error('Rol de usuario no válido');
     const hashedPassword = await bcrypt.hash(password, 10);
     const result = await query(
-        'INSERT INTO users (username, email, password, role) VALUES ($1, $2, $3, $4) RETURNING *',
+        'INSERT INTO users (username, email, password, role, activated_at) VALUES ($1, $2, $3, $4, now()) RETURNING *',
         [username, email, hashedPassword, role]
     );
     return result.rows[0];
