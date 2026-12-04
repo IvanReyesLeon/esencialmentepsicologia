@@ -1,0 +1,70 @@
+.tariff-section {
+    margin-top: 1.5rem;
+}
+
+.tariff-table-scroll {
+    max-height: 22rem;
+    overflow: auto;
+    margin: 0.75rem 0;
+}
+
+.tariff-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.85rem;
+    color: #333;
+}
+
+.tariff-table th,
+.tariff-table td {
+    padding: 0.45rem 0.6rem;
+    text-align: left;
+    border-bottom: 1px solid #eee;
+}
+
+.tariff-rule-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    align-items: flex-end;
+}
+
+.tariff-rule-form label {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.8rem;
+}
+
+.tariff-rule-form input,
+.tariff-rule-form select {
+    padding: 0.45rem;
+    border: 1px solid #ccc;
+    border-radius: 4px;
+}
+
+.tariff-impact {
+    width: min(48rem, 92vw);
+    max-height: 90vh;
+    margin: auto;
+    padding: 1.5rem;
+    border: none;
+    border-radius: 12px;
+    color: #333;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
+}
+
+.tariff-impact ul {
+    padding-left: 1.2rem;
+}
+
+.tariff-impact::backdrop {
+    background: rgba(0, 0, 0, 0.5);
+}
+
+.tariff-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0.5rem;
+}

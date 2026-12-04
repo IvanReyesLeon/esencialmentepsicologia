@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { API_ROOT } from '../services/api';
-import { generateInvoicePDF } from '../utils/invoicePdfGenerator';
+import { generateInvoicePDF, isImmutableInvoiceSnapshot } from '../utils/invoicePdfGenerator';
+import { calculateInvoiceAmounts } from '../utils/invoiceAmounts';
 import ConfirmModal from './ConfirmModal';
 import './BillingTab.css';
 import './BillingDashboard.css'; // Reusing styling if needed
@@ -8,10 +9,16 @@ import './BillingDashboard.css'; // Reusing styling if needed
 const API_URL = `${API_ROOT}/api`;
 const CALENDAR_ID = 'esencialmentepsicologia@gmail.com';
 
+const recordedPaymentAmount = (session) => Number(
+    Object.prototype.hasOwnProperty.call(session, 'paidAmount') ? session.paidAmount : session.price
+);
+const isValidInvoicePrice = (value) => /^(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/.test(value) && Number.isFinite(Number(value));
+
 const BillingTab = ({ user }) => {
     const [view, setView] = useState('months'); // 'months' | 'weeks' | 'detail' | 'pending' | 'invoice'
     const [billingMode, setBillingMode] = useState('calendar'); // 'calendar' | 'payments' | 'invoice'
     const [globalSessions, setGlobalSessions] = useState([]);
+    const [unassignedSessions, setUnassignedSessions] = useState([]);
 
     // Default to current month
     const [globalStartDate, setGlobalStartDate] = useState(() => {
@@ -43,7 +50,7 @@ const BillingTab = ({ user }) => {
     // Price editing states
     const [editingPriceSessionId, setEditingPriceSessionId] = useState(null);
     const [editingPriceValue, setEditingPriceValue] = useState('');
-    const [sessionPrices, setSessionPrices] = useState({}); // Track modified prices locally
+    const [savingPrice, setSavingPrice] = useState(false);
 
     // Revoke modal states
     const [showRevokeModal, setShowRevokeModal] = useState(false);
@@ -54,9 +61,11 @@ const BillingTab = ({ user }) => {
     const [invoiceYear, setInvoiceYear] = useState(new Date().getFullYear());
     const [invoiceMonth, setInvoiceMonth] = useState(new Date().getMonth());
     const [invoiceSessions, setInvoiceSessions] = useState([]);
-    const [invoiceHasPending, setInvoiceHasPending] = useState(false);
-    const [invoicePendingCount, setInvoicePendingCount] = useState(0);
-    const [invoicePendingMessage, setInvoicePendingMessage] = useState('');
+    const [invoiceLoadError, setInvoiceLoadError] = useState('');
+    const [invoiceEdit, setInvoiceEdit] = useState(null);
+    const invoicePendingCount = !invoiceSubmitted && invoiceSessions.filter(session => (
+        ['pending', 'unpaid'].includes(session.paymentStatus) && session.price !== 0
+    )).length;
     const [showConfirmModal, setShowConfirmModal] = useState(false); // State for custom modal
     const [therapistPercentage, setTherapistPercentage] = useState(60);
     const [irpf, setIrpf] = useState(15);
@@ -102,14 +111,14 @@ const BillingTab = ({ user }) => {
             cash: {
                 totalCount: cashSessions.length,
                 pendingCount: cashPending.length,
-                pendingAmount: cashPending.reduce((sum, s) => sum + Number(s.modifiedPrice ?? s.originalPrice ?? s.price ?? 0), 0),
+                pendingAmount: cashPending.reduce((sum, s) => sum + recordedPaymentAmount(s), 0),
                 sessions: cashSessions,
                 pendingSessions: cashPending
             },
             transfer: {
                 totalCount: transferSessions.length,
                 pendingCount: transferPending.length,
-                pendingAmount: transferPending.reduce((sum, s) => sum + Number(s.modifiedPrice ?? s.originalPrice ?? s.price ?? 0), 0),
+                pendingAmount: transferPending.reduce((sum, s) => sum + recordedPaymentAmount(s), 0),
                 sessions: transferSessions,
                 pendingSessions: transferPending
             }
@@ -304,7 +313,10 @@ const BillingTab = ({ user }) => {
                 let url = `${API_URL}/admin/billing/global?startDate=${globalStartDate}&endDate=${globalEndDate}`;
                 fetch(url, { headers: { Authorization: `Bearer ${token}` } })
                     .then(res => res.json())
-                    .then(data => setGlobalSessions(data.sessions || []))
+                    .then(data => {
+                        setGlobalSessions(data.sessions || []);
+                        setUnassignedSessions(data.unassigned || []);
+                    })
                     .catch(err => console.error('Polling global error:', err));
             } else if (billingMode === 'calendar' && view === 'detail' && weekData && selectedWeek) {
                 // Silent update for week detail
@@ -322,13 +334,6 @@ const BillingTab = ({ user }) => {
 
         return () => clearInterval(intervalId);
     }, [billingMode, view, globalStartDate, globalEndDate, selectedWeek, selectedYear, selectedMonth, weekData, user.role]);
-
-    // Fetch invoice data when year/month changes
-    useEffect(() => {
-        if (billingMode === 'invoice') {
-            fetchInvoiceData();
-        }
-    }, [invoiceYear, invoiceMonth, billingMode]);
 
     const fetchGlobalSessions = async () => {
         try {
@@ -351,6 +356,7 @@ const BillingTab = ({ user }) => {
             });
             const data = await res.json();
             setGlobalSessions(data.sessions || []);
+            setUnassignedSessions(data.unassigned || []);
         } catch (error) {
             console.error('Error fetching global sessions:', error);
         } finally {
@@ -439,8 +445,6 @@ const BillingTab = ({ user }) => {
                 paymentDate,
                 sessionDate: session?.date || null,
                 sessionTitle: session?.title || null,
-                originalPrice: session?.price || 55,
-                modifiedPrice: sessionPrices[eventId] || null,
                 targetTherapistId: session?.therapistId || null // For admin to mark other therapists' sessions
             };
 
@@ -469,53 +473,40 @@ const BillingTab = ({ user }) => {
         }
     };
 
-    // Update session price (before assigning payment status)
-    const updateSessionPrice = async (eventId, newPrice, resetToOriginal = false, session = null) => {
+    const updateSessionPrice = async (session, newPrice, resetToOriginal = false, fromInvoice = false) => {
+        if (savingPrice || (!resetToOriginal && !isValidInvoicePrice(newPrice))) return;
+        setSavingPrice(true);
         try {
             const token = localStorage.getItem('token');
-            const res = await fetch(`${API_URL}/admin/billing/sessions/${eventId}/price`, {
+            const res = await fetch(`${API_URL}/admin/billing/sessions/${encodeURIComponent(session.id)}/price`, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                     Authorization: `Bearer ${token}`
                 },
                 body: JSON.stringify({
-                    modifiedPrice: resetToOriginal ? null : parseFloat(newPrice),
-                    resetToOriginal,
-                    sessionDate: session?.date || null,
-                    sessionTitle: session?.title || null,
-                    originalPrice: session?.price || 55,
-                    targetTherapistId: session?.therapistId || null
+                    ...(resetToOriginal ? { resetToOriginal: true } : { modifiedPrice: Number(newPrice) }),
+                    ...(user.role === 'admin' && session.therapistId ? { targetTherapistId: session.therapistId } : {})
                 })
             });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.message || 'Error al actualizar el precio');
 
-            if (res.ok) {
-                const data = await res.json();
-                // Update local state
-                if (resetToOriginal) {
-                    setSessionPrices(prev => {
-                        const updated = { ...prev };
-                        delete updated[eventId];
-                        return updated;
-                    });
-                } else {
-                    setSessionPrices(prev => ({ ...prev, [eventId]: parseFloat(newPrice) }));
-                }
-                // Refresh data
-                if (billingMode === 'payments') {
-                    fetchGlobalSessions();
-                } else {
-                    fetchWeekDetail();
-                }
+            if (fromInvoice) {
+                const { price, originalPrice, modifiedPrice, tariffPrice } = data;
+                setInvoiceSessions(prev => prev.map(item => (
+                    item.id === session.id ? { ...item, price, originalPrice, modifiedPrice, tariffPrice } : item
+                )));
+                setInvoiceEdit(null);
             } else {
-                const error = await res.json();
-                alert(error.message || 'Error al actualizar precio');
+                setEditingPriceSessionId(null);
+                setEditingPriceValue('');
+                fetchGlobalSessions();
             }
-
-            setEditingPriceSessionId(null);
-            setEditingPriceValue('');
         } catch (error) {
-            console.error('Error updating price:', error);
+            setErrorModal({ isOpen: true, title: 'No se pudo guardar el precio', message: error.message });
+        } finally {
+            setSavingPrice(false);
         }
     };
 
@@ -540,41 +531,15 @@ const BillingTab = ({ user }) => {
                     Authorization: `Bearer ${token}`
                 },
                 body: JSON.stringify({
-                    sessionDate: session.date,
-                    sessionTitle: session.title,
-                    originalPrice: session.originalPrice || 55,
                     targetTherapistId: session.therapistId
                 })
             });
 
             if (res.ok) {
-                // 1. Update local state immediately to reflect changes without waiting for fetch
-                setGlobalSessions(prev => prev.map(s => {
-                    if (s.id === session.id) {
-                        return {
-                            ...s,
-                            price: session.originalPrice || 55, // Reset to original price
-                            modifiedPrice: null,
-                            paymentStatus: 'pending',
-                            paymentDate: null
-                        };
-                    }
-                    return s;
-                }));
-
-                // 2. Remove from local edited prices map
-                setSessionPrices(prev => {
-                    const updated = { ...prev };
-                    delete updated[session.id];
-                    return updated;
-                });
-
-                // 3. Highlight the revoked session
                 setRecentlyRevokedId(session.id);
                 // Clear highlight after 5 seconds
                 setTimeout(() => setRecentlyRevokedId(null), 5000);
 
-                // 4. Background refresh to ensure consistency
                 fetchGlobalSessions();
             } else {
                 const error = await res.json();
@@ -658,89 +623,66 @@ const BillingTab = ({ user }) => {
         setBillingMode('payments');
     };
 
-    const fetchInvoiceData = async () => {
+    const fetchInvoiceData = useCallback(async (signal) => {
         try {
             setLoading(true);
+            setInvoiceLoadError('');
+            setInvoiceEdit(null);
             const token = localStorage.getItem('token');
-            const res = await fetch(
-                `${API_URL}/admin/billing/monthly-sessions?year=${invoiceYear}&month=${invoiceMonth}`,
-                { headers: { Authorization: `Bearer ${token}` } }
-            );
-            const data = await res.json();
-
-            // FIX: Check for error response (400) or hasPending flag
-            if (!res.ok || data.hasPending || data.error) {
-                // Has pending sessions - show warning
-                setInvoiceHasPending(true);
-                setInvoicePendingCount(data.pendingCount || 0);
-                setInvoicePendingMessage(data.message || 'Tienes sesiones pendientes de revisar.');
-                setInvoiceSessions([]);
-            } else {
-                // All sessions are ready for invoice
-                setInvoiceHasPending(false);
-                setInvoicePendingMessage('');
-                setInvoiceSessions(data.sessions || []);
-            }
-
-            // Check if already submitted
+            const options = { headers: { Authorization: `Bearer ${token}` }, signal };
+            const period = `year=${invoiceYear}&month=${invoiceMonth}`;
             const statusRes = await fetch(
-                `${API_URL}/admin/billing/invoice-status?year=${invoiceYear}&month=${invoiceMonth}`,
-                { headers: { Authorization: `Bearer ${token}` } }
+                `${API_URL}/admin/billing/invoice-status?${period}`, options
             );
             const statusData = await statusRes.json();
+            if (!statusRes.ok) throw new Error(statusData.message || 'No se pudo consultar la factura.');
+
             if (statusData.submitted) {
+                const submission = statusData.submission;
                 setInvoiceSubmitted(true);
-                setSubmissionData(statusData.submission);
-                
-                // Set taxes and VAT treatment from stored data if available
-                if (statusData.submission.vat_treatment) {
-                    setVatTreatment(statusData.submission.vat_treatment);
-                } else {
-                    setVatTreatment(null);
+                setSubmissionData(submission);
+                setInvoiceSessions(submission.invoice_snapshot?.sessions || []);
+                setVatTreatment(submission.vat_treatment || null);
+                setIrpf(Number(submission.irpf_percentage));
+                setTherapistPercentage(100 - Number(submission.center_percentage));
+                setInvoiceNumber(submission.invoice_number || '');
+                const exclusions = submission.excluded_session_ids;
+                let excludedIds = exclusions;
+                if (typeof exclusions === 'string') {
+                    try { excludedIds = JSON.parse(exclusions); } catch { excludedIds = []; }
                 }
-
-                if (statusData.submission.irpf_percentage !== undefined) {
-                    setIrpf(Number(statusData.submission.irpf_percentage));
-                }
-                if (statusData.submission.invoice_number) {
-                    setInvoiceNumber(statusData.submission.invoice_number);
-                }
-
-                // Load exclusions if any
-                if (statusData.submission.excluded_session_ids) {
-                    // Check if it's a string (JSON) or already an object
-                    let exclusions = statusData.submission.excluded_session_ids;
-                    if (typeof exclusions === 'string') {
-                        try { exclusions = JSON.parse(exclusions); } catch (e) { exclusions = []; }
-                    }
-                    setExcludedSessions(new Set(exclusions));
-                } else {
-                    setExcludedSessions(new Set());
-                }
+                setExcludedSessions(new Set(Array.isArray(excludedIds) ? excludedIds : []));
             } else {
+                const [sessionsRes, myDataRes] = await Promise.all([
+                    fetch(`${API_URL}/admin/billing/monthly-sessions?${period}`, options),
+                    fetch(`${API_URL}/admin/billing/my-data?t=${Date.now()}`, options)
+                ]);
+                const [data, myData] = await Promise.all([sessionsRes.json(), myDataRes.json()]);
+                if (!sessionsRes.ok || !myDataRes.ok) {
+                    throw new Error(data.message || 'No se pudo cargar la pre-factura.');
+                }
                 setInvoiceSubmitted(false);
                 setSubmissionData(null);
-                setVatTreatment(null); // Requiere selección explícita en cada nueva presentación
+                setInvoiceSessions(data.sessions || []);
+                setTherapistPercentage(Number(myData.percentage ?? 60));
+                setVatTreatment(null);
+                setIrpf(15);
+                setInvoiceNumber('');
                 setExcludedSessions(new Set());
             }
-
-            // Fetch Therapist Configuration (Percentage & IRPF)
-            const myDataRes = await fetch(`${API_URL}/admin/billing/my-data?t=${Date.now()}`, {
-                headers: { Authorization: `Bearer ${token}` }
-            });
-            const myData = await myDataRes.json();
-            if (myData && myData.percentage) {
-                setTherapistPercentage(Number(myData.percentage));
-            }
-            // Assuming IRPF might also be configurable in the future, currently hardcoded or passed.
-            // For now, only percentage is dynamic based on user request.
-
         } catch (error) {
-            console.error('Error fetching invoice data:', error);
+            if (!signal?.aborted) setInvoiceLoadError(error.message);
         } finally {
-            setLoading(false);
+            if (!signal?.aborted) setLoading(false);
         }
-    };
+    }, [invoiceYear, invoiceMonth]);
+
+    useEffect(() => {
+        if (billingMode !== 'invoice') return;
+        const controller = new AbortController();
+        fetchInvoiceData(controller.signal);
+        return () => controller.abort();
+    }, [billingMode, fetchInvoiceData]);
 
     // Helper to toggle exclusion
     const toggleSessionExclusion = (sessionId) => {
@@ -770,18 +712,9 @@ const BillingTab = ({ user }) => {
             setLoading(true);
             const token = localStorage.getItem('token');
 
-            // Recalculate totals based on active sessions (filtered by exclusion)
             const activeInvoiceSessions = invoiceSessions.filter(s => !excludedSessions.has(s.id));
-            const activeSubtotal = activeInvoiceSessions.reduce((sum, s) => sum + (s.price || 0), 0);
             const centerPercentage = 100 - therapistPercentage;
-            const activeCenterAmount = activeSubtotal * (centerPercentage / 100);
-            const activeBaseDisponible = activeSubtotal * (therapistPercentage / 100);
-            const activeIvaPercentage = vatTreatment === 'STANDARD' ? 21 : 0;
-            const activeIvaAmount = vatTreatment === 'STANDARD' ? (activeBaseDisponible * 0.21) : 0;
-            const activeIrpfAmount = activeBaseDisponible * (irpf / 100);
-            const activeTotalFactura = activeBaseDisponible + activeIvaAmount - activeIrpfAmount;
-
-            const excludedArray = Array.from(excludedSessions);
+            const { subtotal } = calculateInvoiceAmounts(activeInvoiceSessions, centerPercentage, irpf, vatTreatment);
 
             const res = await fetch(`${API_URL}/admin/billing/submit-invoice`, {
                 method: 'POST',
@@ -792,31 +725,18 @@ const BillingTab = ({ user }) => {
                 body: JSON.stringify({
                     month: invoiceMonth,
                     year: invoiceYear,
-                    subtotal: activeSubtotal,
+                    expected_subtotal: subtotal,
                     center_percentage: centerPercentage,
-                    center_amount: activeCenterAmount,
                     irpf_percentage: irpf,
-                    irpf_amount: activeIrpfAmount,
-                    iva_percentage: activeIvaPercentage,
-                    iva_amount: activeIvaAmount,
-                    total_amount: activeTotalFactura,
                     invoice_number: invoiceNumber,
-                    excluded_session_ids: excludedArray,
-                    vatTreatment: vatTreatment,
-                    sessions: activeInvoiceSessions.map(s => ({
-                        id: s.id,
-                        date: s.date,
-                        startTime: s.startTime,
-                        title: s.title,
-                        price: s.price
-                    }))
+                    excluded_session_ids: Array.from(excludedSessions),
+                    vatTreatment
                 })
             });
 
             if (res.ok) {
                 alert('✅ Factura presentada correctamente');
-                // Refresh data
-                fetchInvoiceData();
+                await fetchInvoiceData();
             } else {
                 const error = await res.json();
                 alert('❌ Error al presentar factura: ' + error.message);
@@ -834,11 +754,18 @@ const BillingTab = ({ user }) => {
     const handleInvoiceClick = () => {
         setBillingMode('invoice');
         setView('invoice');
-        fetchInvoiceData();
     };
 
     const downloadInvoicePDF = async () => {
         try {
+            if (invoiceSubmitted && isImmutableInvoiceSnapshot(submissionData?.invoice_snapshot)) {
+                generateInvoicePDF({
+                    snapshot: submissionData.invoice_snapshot,
+                    month: invoiceMonth,
+                    year: invoiceYear
+                });
+                return;
+            }
             // Fetch billing data
             const token = localStorage.getItem('token');
             const [therapistRes, centerRes] = await Promise.all([
@@ -852,7 +779,9 @@ const BillingTab = ({ user }) => {
 
             const therapistData = await therapistRes.json();
             const centerData = await centerRes.json();
-            const activeInvoiceSessions = invoiceSessions.filter(s => !excludedSessions.has(s.id));
+            const activeInvoiceSessions = invoiceSubmitted
+                ? invoiceSessions
+                : invoiceSessions.filter(s => !excludedSessions.has(s.id) && s.price > 0);
 
             generateInvoicePDF({
                 snapshot: submissionData?.invoice_snapshot,
@@ -1073,7 +1002,7 @@ const BillingTab = ({ user }) => {
                                                 </span>
                                             </div>
                                             <div className="session-card-footer">
-                                                <span className="session-price">{formatCurrency(session.price)}</span>
+                                                <span className="session-price">{session.price == null ? 'Tarifa sin resolver' : formatCurrency(session.price)}</span>
                                             </div>
                                         </div>
                                     ))}
@@ -1128,7 +1057,7 @@ const BillingTab = ({ user }) => {
 
                 {/* Tabs para sesiones facturables vs no facturables */}
                 {(() => {
-                    const billableSessions = weekData.sessions?.filter(s => s.price > 0 && s.paymentStatus !== 'cancelled') || [];
+                    const billableSessions = weekData.sessions?.filter(s => s.price !== 0 && s.paymentStatus !== 'cancelled') || [];
                     const nonBillableSessions = weekData.sessions?.filter(s => s.price === 0 || s.paymentStatus === 'cancelled') || [];
 
                     return (
@@ -1156,6 +1085,7 @@ const BillingTab = ({ user }) => {
                                                 <span className="session-time">{session.startTime} - {session.endTime}</span>
                                             </div>
                                             <div className="session-patient">{session.title}</div>
+                                            {session.price == null && <small className="billing-price-detail">Tarifa sin resolver</small>}
                                         </div>
                                         <div className="payment-options read-only">
                                             <span className={`status-badge ${(['cash', 'transfer', 'bizum'].includes(session.paymentStatus) && !session.reviewedAt) ? 'pending' : session.paymentStatus}`}>
@@ -1223,18 +1153,20 @@ const BillingTab = ({ user }) => {
         // Calculate totals from ALL billable sessions (consistent counters)
         const summary = allBillableSessions.reduce((acc, s) => {
             if (s.paymentStatus === 'cancelled') return acc;
-            acc.total += s.price;
+            const price = Number(s.price);
+            acc.total += price;
             acc.totalSessions += 1;
             if (s.paymentStatus === 'pending' || s.paymentStatus === 'unpaid') {
-                acc.pending += s.price;
+                acc.pending += price;
                 acc.pendingSessions += 1;
             } else {
-                acc.paid += s.price;
+                const paidAmount = recordedPaymentAmount(s);
+                acc.paid += paidAmount;
                 acc.paidSessions += 1;
                 if (s.paymentStatus === 'cash') {
-                    acc.cash += s.price;
+                    acc.cash += paidAmount;
                 } else if (s.paymentStatus === 'transfer' || s.paymentStatus === 'bizum') {
-                    acc.transfer += s.price;
+                    acc.transfer += paidAmount;
                 }
             }
             return acc;
@@ -1252,6 +1184,10 @@ const BillingTab = ({ user }) => {
 
         // Get unique therapist names for filter dropdown
         const therapistNames = [...new Set(globalSessions.map(s => s.therapistName))].sort();
+
+        const unpricedCount = allBillableSessions
+            .filter(s => s.price == null && s.paymentStatus !== 'cancelled').length;
+        const reviewList = user.role === 'admin' ? unassignedSessions : [];
 
         return (
             <div className="billing-detail global-payment-view">
@@ -1434,7 +1370,7 @@ const BillingTab = ({ user }) => {
                                                                     <div className="session-details-mini">
                                                                         <span className="date">{formatDate(s.date)}</span>
                                                                         <span className="title">{formatSessionTitle(s.title)}</span>
-                                                                        <span className="price">{formatCurrency(s.modifiedPrice || s.originalPrice || s.price)}</span>
+                                                                        <span className="price">{formatCurrency(recordedPaymentAmount(s))}</span>
                                                                     </div>
                                                                     {isReviewed && <span className="mini-badge">Revisado</span>}
                                                                 </div>
@@ -1488,7 +1424,7 @@ const BillingTab = ({ user }) => {
                                                                     <div className="session-details-mini">
                                                                         <span className="date">{formatDate(s.date)}</span>
                                                                         <span className="title">{formatSessionTitle(s.title)}</span>
-                                                                        <span className="price">{formatCurrency(s.modifiedPrice || s.originalPrice || s.price)}</span>
+                                                                        <span className="price">{formatCurrency(recordedPaymentAmount(s))}</span>
                                                                     </div>
                                                                 </div>
                                                             );
@@ -1503,19 +1439,32 @@ const BillingTab = ({ user }) => {
                     })()
                 )}
 
+                {(unpricedCount > 0 || reviewList.length > 0) && (
+                    <section className="billing-review" aria-labelledby="billing-review-title">
+                        <h3 id="billing-review-title">Pendiente de revisión</h3>
+                        {unpricedCount > 0 && (
+                            <p>Sesiones sin tarifa resuelta: {unpricedCount}. No suman en los totales y no se pueden facturar hasta asignarles una tarifa o un precio.</p>
+                        )}
+                        {reviewList.length > 0 && (
+                            <>
+                                <p>Sesiones sin colaborador identificado: {reviewList.length}. Corrige la etiqueta del evento en Calendar para que entren en su facturación.</p>
+                                <ul>
+                                    {reviewList.map(s => (
+                                        <li key={s.id}>{formatDate(s.date)} · {s.startTime} · {s.durationMinutes} min · {s.title}</li>
+                                    ))}
+                                </ul>
+                            </>
+                        )}
+                    </section>
+                )}
+
                 <div className="global-sessions-list">
                     {visibleSessions.length === 0 ? (
                         <p className="no-sessions">No hay sesiones en este periodo.</p>
                     ) : (
                         visibleSessions.map(session => {
-                            // Check both local state and server-side modified price
-                            const hasServerModifiedPrice = session.modifiedPrice !== null && session.modifiedPrice !== undefined;
-                            const hasLocalModifiedPrice = sessionPrices[session.id] !== undefined;
-                            const hasModifiedPrice = hasLocalModifiedPrice || hasServerModifiedPrice;
-
-                            // Display price priority: local edit > server modified > server price
-                            const displayPrice = sessionPrices[session.id] || session.price;
-                            const originalPrice = session.originalPrice || 55;
+                            const hasModifiedPrice = session.modifiedPrice != null;
+                            const displayPrice = session.price;
 
                             return (
                                 <div key={session.id} className={`pending-session-card ${session.paymentStatus} global-card ${recentlyRevokedId === session.id ? 'recently-revoked' : ''}`}>
@@ -1529,14 +1478,14 @@ const BillingTab = ({ user }) => {
                                         <span className="session-title">{session.title}</span>
 
                                         {/* Price display/edit section */}
-                                        {(session.paymentStatus === 'pending' || session.paymentStatus === 'unpaid') ? (
+                                        {(session.paymentStatus === 'pending' || session.paymentStatus === 'unpaid') && session.canEditPrice !== false ? (
                                             <div className="session-price-edit">
                                                 {editingPriceSessionId === session.id ? (
                                                     <div className="price-input-row">
                                                         <input
                                                             type="number"
                                                             min="0"
-                                                            step="1"
+                                                            step="0.01"
                                                             value={editingPriceValue}
                                                             onChange={(e) => setEditingPriceValue(e.target.value)}
                                                             className="price-input-mini"
@@ -1544,8 +1493,8 @@ const BillingTab = ({ user }) => {
                                                         />
                                                         <button
                                                             className="btn-confirm-price"
-                                                            onClick={() => updateSessionPrice(session.id, editingPriceValue, false, session)}
-                                                            disabled={!editingPriceValue}
+                                                            onClick={() => updateSessionPrice(session, editingPriceValue)}
+                                                            disabled={savingPrice || !isValidInvoicePrice(editingPriceValue)}
                                                             title="Guardar precio"
                                                         >✅</button>
                                                         <button
@@ -1560,18 +1509,19 @@ const BillingTab = ({ user }) => {
                                                             className={`session-price editable ${hasModifiedPrice ? 'modified' : ''}`}
                                                             onClick={() => {
                                                                 setEditingPriceSessionId(session.id);
-                                                                setEditingPriceValue(displayPrice.toString());
+                                                                setEditingPriceValue(String(displayPrice ?? ''));
                                                             }}
                                                             title="Clic para editar precio"
                                                         >
-                                                            {formatCurrency(displayPrice)}
+                                                            {displayPrice == null ? 'Tarifa sin resolver' : formatCurrency(displayPrice)}
                                                             {!hasModifiedPrice && <span className="edit-icon">✏️</span>}
                                                             {hasModifiedPrice && <span className="modified-indicator">(editado)</span>}
                                                         </span>
                                                         {hasModifiedPrice && (
                                                             <button
                                                                 className="btn-reset-price"
-                                                                onClick={() => updateSessionPrice(session.id, null, true, session)}
+                                                                onClick={() => updateSessionPrice(session, null, true)}
+                                                                disabled={savingPrice}
                                                                 title="Restablecer precio original"
                                                             >↩️</button>
                                                         )}
@@ -1582,15 +1532,15 @@ const BillingTab = ({ user }) => {
                                             /* For paid sessions, show price (admin) with revoke option if modified */
                                             <div className="price-display-row">
                                                 <span className={`session-price ${hasModifiedPrice ? 'modified' : ''}`}>
-                                                    {formatCurrency(displayPrice)}
+                                                    {displayPrice == null ? 'Tarifa sin resolver' : formatCurrency(displayPrice)}
                                                     {hasModifiedPrice && <span className="modified-indicator">(editado)</span>}
                                                 </span>
                                                 {/* Revoke only for admin */}
-                                                {user.role === 'admin' && hasModifiedPrice && (
+                                                {user.role === 'admin' && hasModifiedPrice && session.canEditPrice !== false && (
                                                     <button
                                                         className="btn-revoke-price"
                                                         onClick={() => handleRevokeClick(session)}
-                                                        title="Revocar cambio y devolver a pendiente"
+                                                        title="Restablecer tarifa de facturación"
                                                     >🔄 Revocar</button>
                                                 )}
                                             </div>
@@ -1598,6 +1548,11 @@ const BillingTab = ({ user }) => {
 
                                         {session.paymentStatus !== 'pending' && (
                                             <>
+                                                {user.role === 'admin' && session.paidAmount != null && (
+                                                    <small className="billing-price-detail">
+                                                        Cobrado {formatCurrency(recordedPaymentAmount(session))}
+                                                    </small>
+                                                )}
                                                 {/* Badge 1: Payment Type */}
                                                 <span className={`status-badge ${session.paymentStatus} mini-badge badge-payment-type`}>
                                                     {session.paymentStatus === 'transfer' || session.paymentStatus === 'bizum' ? '🏦 Transferencia' :
@@ -1780,7 +1735,7 @@ const BillingTab = ({ user }) => {
                                                             <div className="pending-session-info">
                                                                 <span className="session-time">{session.startTime}</span>
                                                                 <span className="session-title">{session.title}</span>
-                                                                <span className="session-price">{formatCurrency(session.price)}</span>
+                                                                <span className="session-price">{session.price == null ? 'Tarifa sin resolver' : formatCurrency(session.price)}</span>
                                                                 {session.paymentStatus !== 'pending' && (
                                                                     <span className={`status-badge ${session.paymentStatus} mini-badge`}>
                                                                         {session.paymentStatus === 'transfer' || session.paymentStatus === 'bizum' ? '🏦' :
@@ -1845,36 +1800,40 @@ const BillingTab = ({ user }) => {
 
     // === INVOICE GENERATOR VIEW ===
     const renderInvoiceGenerator = () => {
-        // Calculate totals
-        const subtotal = invoiceSessions.reduce((sum, s) => sum + (s.price || 0), 0);
-        const centerPercentage = 100 - therapistPercentage;
-
-        // Filter active sessions for display
-        const activeInvoiceSessions = invoiceSessions.filter(s => !excludedSessions.has(s.id));
-
-        const activeSubtotal = activeInvoiceSessions.reduce((sum, s) => sum + (s.price || 0), 0);
-        const activeCenterAmount = activeSubtotal * (centerPercentage / 100);
-        const activeBaseDisponible = activeSubtotal * (therapistPercentage / 100);
-        const activeIvaPercentage = vatTreatment === 'STANDARD' ? 21 : 0;
-        const activeIvaAmount = vatTreatment === 'STANDARD' ? (activeBaseDisponible * 0.21) : 0;
-        const activeIrpfAmount = activeBaseDisponible * (irpf / 100);
-        const activeTotalFactura = activeBaseDisponible + activeIvaAmount - activeIrpfAmount;
-
-        // Count excluded
+        const previewSessions = invoiceSessions
+            .filter(session => !excludedSessions.has(session.id))
+            .map(session => session.id === invoiceEdit?.id && isValidInvoicePrice(invoiceEdit.value)
+                ? { ...session, price: Number(invoiceEdit.value) }
+                : session);
+        const amounts = invoiceSubmitted
+            ? submissionData.invoice_snapshot?.financial ?? {
+                subtotal: submissionData.subtotal,
+                centerPercentage: Number(submissionData.center_percentage),
+                centerAmount: submissionData.center_amount,
+                baseDisponible: Number(submissionData.subtotal) - Number(submissionData.center_amount),
+                irpfAmount: submissionData.irpf_amount,
+                vatAmount: submissionData.iva_amount,
+                totalAmount: submissionData.total_amount
+            }
+            : calculateInvoiceAmounts(previewSessions, 100 - therapistPercentage, irpf, vatTreatment);
         const excludedCount = excludedSessions.size;
+        const hasUnresolvedPrice = !invoiceSubmitted && previewSessions.some(session => session.price == null);
+        const canDownload = !savingPrice && !invoiceEdit && !invoicePendingCount && !hasUnresolvedPrice &&
+            (invoiceSubmitted || previewSessions.some(session => session.price > 0));
+        const currentYear = new Date().getFullYear();
 
         return (
             <div className="billing-detail invoice-view">
                 <div className="billing-header">
-                    <button className="btn-back-billing" onClick={() => setBillingMode('calendar')}>← Volver</button>
-                    <h2>📄 Generar Factura</h2>
+                    <button className="btn-back-billing" disabled={savingPrice} onClick={() => setBillingMode('calendar')}>← Volver</button>
+                    <h2>{invoiceSubmitted ? 'Factura presentada' : 'Pre-factura'}</h2>
                 </div>
 
                 {/* Month/Year Selector */}
                 <div className="invoice-month-selector">
                     <label>
                         Mes:
-                        <select value={invoiceMonth} onChange={(e) => setInvoiceMonth(parseInt(e.target.value))}>
+                        <select disabled={savingPrice} value={invoiceMonth} onChange={(e) => setInvoiceMonth(Number(e.target.value))}>
                             {months.map((month, index) => (
                                 <option key={index} value={index}>{month}</option>
                             ))}
@@ -1882,8 +1841,8 @@ const BillingTab = ({ user }) => {
                     </label>
                     <label>
                         Año:
-                        <select value={invoiceYear} onChange={(e) => setInvoiceYear(parseInt(e.target.value))}>
-                            {[2024, 2025, 2026].map(year => (
+                        <select disabled={savingPrice} value={invoiceYear} onChange={(e) => setInvoiceYear(Number(e.target.value))}>
+                            {Array.from({ length: Math.max(3, currentYear - 2023) }, (_, index) => 2024 + index).map(year => (
                                 <option key={year} value={year}>{year}</option>
                             ))}
                         </select>
@@ -1891,11 +1850,12 @@ const BillingTab = ({ user }) => {
                 </div>
 
                 {/* Pending Sessions Warning */}
-                {invoiceHasPending ? (
+                {Boolean(invoicePendingCount) && !invoiceLoadError && (
                     <div className="invoice-pending-warning">
-                        <p>⚠️ {invoicePendingMessage}</p>
+                        <p>Hay {invoicePendingCount} {invoicePendingCount === 1 ? 'sesión pendiente' : 'sesiones pendientes'} de confirmar el pago.</p>
                         <button
                             className="btn-go-to-payments"
+                            disabled={savingPrice}
                             onClick={() => {
                                 setBillingMode('payments');
                                 const year = invoiceYear;
@@ -1910,7 +1870,10 @@ const BillingTab = ({ user }) => {
                             Ir a Gestión de Pagos
                         </button>
                     </div>
-                ) : invoiceSessions.length === 0 ? (
+                )}
+                {invoiceLoadError ? (
+                    <p role="alert">{invoiceLoadError}</p>
+                ) : !invoiceSubmitted && invoiceSessions.length === 0 ? (
                     <div className="no-sessions">
                         <p>No hay sesiones facturables en este mes.</p>
                     </div>
@@ -1984,7 +1947,7 @@ const BillingTab = ({ user }) => {
                         </div>
 
                         {/* Sessions Table */}
-                        <div className="invoice-sessions-table">
+                        {invoiceSessions.length > 0 && <div className="invoice-sessions-table">
                             <div className="table-header-with-hint">
                                 <h3>Sesiones del Mes</h3>
                                 <span className="scroll-hint">← Desliza para ver más →</span>
@@ -1993,33 +1956,77 @@ const BillingTab = ({ user }) => {
                                 <thead>
                                     <tr>
                                         <th>Fecha</th>
-                                        <th>Hora</th>
-                                        <th>Paciente</th>
-                                        <th>Precio</th>
-                                        <th style={{ width: '50px' }}>Exc.</th>
+                                        {!invoiceSubmitted && <th>Hora</th>}
+                                        {!invoiceSubmitted && <th>Paciente</th>}
+                                        <th>Precio de facturación</th>
+                                        {!invoiceSubmitted && <th>Incluir</th>}
                                     </tr>
                                 </thead>
                                 <tbody>
                                     {invoiceSessions.map((session, index) => {
-                                        const isExcluded = excludedSessions.has(session.id);
+                                        const isExcluded = !invoiceSubmitted && excludedSessions.has(session.id);
+                                        const editing = invoiceEdit?.id === session.id;
+                                        const canEdit = !invoiceSubmitted && session.canEditPrice !== false;
+                                        const sessionLabel = [formatDate(session.date), session.startTime, session.title].filter(Boolean).join(' · ');
                                         return (
                                             <tr key={session.id || index} className={isExcluded ? 'session-excluded' : ''}>
-                                                <td>{formatDate(session.date)}</td>
-                                                <td>{session.startTime}</td>
-                                                <td>{session.title}</td>
-                                                <td>{formatCurrency(session.price)}</td>
-                                                <td className="text-center">
-                                                    {!invoiceSubmitted && (
-                                                        <button
-                                                            className={`btn-exclude-session ${isExcluded ? 'active' : ''}`}
-                                                            onClick={() => toggleSessionExclusion(session.id)}
-                                                            title={isExcluded ? "Incluir de nuevo" : "Excluir de factura"}
-                                                        >
-                                                            {isExcluded ? '↩️' : '❌'}
-                                                        </button>
+                                                <td>{formatDate(session.date) || '—'}</td>
+                                                {!invoiceSubmitted && <td>{session.startTime}</td>}
+                                                {!invoiceSubmitted && <td>{session.title}</td>}
+                                                <td className="invoice-session-price">
+                                                    <strong>{session.price == null ? 'Tarifa sin resolver' : formatCurrency(session.price)}</strong>
+                                                    {session.originalPrice != null && session.modifiedPrice != null && (
+                                                        <small className="billing-price-detail">
+                                                            Original {formatCurrency(session.originalPrice)}
+                                                        </small>
                                                     )}
-                                                    {invoiceSubmitted && isExcluded && '❌'}
+                                                    {canEdit && (editing ? (
+                                                        <form className="invoice-price-editor" onSubmit={(event) => {
+                                                            event.preventDefault();
+                                                            updateSessionPrice(session, invoiceEdit.value, false, true);
+                                                        }}>
+                                                            <input
+                                                                aria-label={`Nuevo precio de ${sessionLabel}`}
+                                                                className="price-input-mini"
+                                                                type="number"
+                                                                min="0"
+                                                                step="0.01"
+                                                                value={invoiceEdit.value}
+                                                                onChange={(event) => setInvoiceEdit({ id: session.id, value: event.target.value })}
+                                                                disabled={savingPrice}
+                                                                required
+                                                                autoFocus
+                                                            />
+                                                            <button type="submit" className="btn btn-small btn-primary" disabled={savingPrice || !isValidInvoicePrice(invoiceEdit.value)}>
+                                                                {savingPrice ? 'Guardando…' : 'Guardar'}
+                                                            </button>
+                                                            <button type="button" className="btn btn-small btn-secondary" disabled={savingPrice} onClick={() => setInvoiceEdit(null)}>
+                                                                Cancelar
+                                                            </button>
+                                                        </form>
+                                                    ) : (
+                                                        <div className="invoice-price-editor">
+                                                            <button type="button" className="btn btn-small btn-secondary" aria-label={`Editar precio de ${sessionLabel}`} disabled={savingPrice || Boolean(invoiceEdit)} onClick={() => setInvoiceEdit({ id: session.id, value: String(session.price ?? '') })}>
+                                                                Editar precio
+                                                            </button>
+                                                            {(session.modifiedPrice != null || (session.tariffPrice != null && Number(session.tariffPrice) !== Number(session.price))) && session.canResetPrice !== false && (
+                                                                <button type="button" className="btn btn-small btn-secondary" aria-label={`Restablecer tarifa de ${sessionLabel}`} disabled={savingPrice || Boolean(invoiceEdit)} onClick={() => updateSessionPrice(session, null, true, true)}>
+                                                                    Restablecer tarifa
+                                                                </button>
+                                                            )}
+                                                        </div>
+                                                    ))}
                                                 </td>
+                                                {!invoiceSubmitted && <td className="text-center">
+                                                    <button
+                                                        className={`btn-exclude-session ${isExcluded ? 'active' : ''}`}
+                                                        onClick={() => toggleSessionExclusion(session.id)}
+                                                        aria-label={`${isExcluded ? 'Incluir' : 'Excluir'} ${sessionLabel}`}
+                                                        disabled={savingPrice}
+                                                    >
+                                                        {isExcluded ? '↩️' : '❌'}
+                                                    </button>
+                                                </td>}
                                             </tr>
                                         )
                                     })}
@@ -2030,21 +2037,22 @@ const BillingTab = ({ user }) => {
                                     <small>ℹ️ Se han excluido {excludedCount} sesión(es) de los cálculos.</small>
                                 </div>
                             )}
-                        </div>
+                        </div>}
+                        {hasUnresolvedPrice && <p role="status">Asigna un precio o excluye las sesiones sin tarifa antes de presentar la factura.</p>}
 
                         {/* Invoice Summary */}
-                        <div className="invoice-summary">
+                        <div className="invoice-summary" aria-live="polite">
                             <div className="summary-row">
                                 <span>SUBTOTAL:</span>
-                                <span>{formatCurrency(activeSubtotal)}</span>
+                                <span>{formatCurrency(amounts.subtotal)}</span>
                             </div>
                             <div className="summary-row">
-                                <span>PORCENTAJE CENTRO ({centerPercentage}%):</span>
-                                <span>{formatCurrency(activeCenterAmount)}</span>
+                                <span>PORCENTAJE CENTRO ({amounts.centerPercentage}%):</span>
+                                <span>{formatCurrency(amounts.centerAmount)}</span>
                             </div>
                             <div className="summary-row">
                                 <span>BASE DISPONIBLE ({therapistPercentage}%):</span>
-                                <span>{formatCurrency(activeBaseDisponible)}</span>
+                                <span>{formatCurrency(amounts.baseDisponible)}</span>
                             </div>
                             <div className="summary-row">
                                 <span>IVA:</span>
@@ -2052,7 +2060,7 @@ const BillingTab = ({ user }) => {
                                     {vatTreatment === 'EXEMPT'
                                         ? 'Exento'
                                         : vatTreatment === 'STANDARD'
-                                        ? `+ 21% (${formatCurrency(activeIvaAmount)})`
+                                        ? `+ 21% (${formatCurrency(amounts.vatAmount)})`
                                         : invoiceSubmitted && submissionData?.iva_percentage !== undefined
                                         ? `${submissionData.iva_percentage}% (${formatCurrency(submissionData.iva_amount || 0)})`
                                         : <span style={{ color: '#e53e3e', fontSize: '0.85rem' }}>Pendiente de selección</span>}
@@ -2060,17 +2068,17 @@ const BillingTab = ({ user }) => {
                             </div>
                             <div className="summary-row">
                                 <span>- {irpf}% IRPF:</span>
-                                <span>{formatCurrency(activeIrpfAmount)}</span>
+                                <span>{formatCurrency(amounts.irpfAmount)}</span>
                             </div>
                             <div className="summary-row total">
                                 <span>TOTAL FACTURA:</span>
-                                <span>{formatCurrency(activeTotalFactura)}</span>
+                                <span>{formatCurrency(amounts.totalAmount)}</span>
                             </div>
                         </div>
 
                         {/* Action Buttons */}
                         <div className="invoice-actions">
-                            <button className="btn-download-pdf" onClick={downloadInvoicePDF}>
+                            <button className="btn-download-pdf" onClick={downloadInvoicePDF} disabled={!canDownload}>
                                 Descargar PDF
                             </button>
 
@@ -2082,7 +2090,7 @@ const BillingTab = ({ user }) => {
                                 <button
                                     className="btn-submit-invoice"
                                     onClick={submitInvoice}
-                                    disabled={!vatTreatment}
+                                    disabled={!vatTreatment || !canDownload}
                                     title={!vatTreatment ? "Selecciona el tratamiento de IVA para presentar la factura" : ""}
                                 >
                                     Presentar Factura
@@ -2106,12 +2114,14 @@ const BillingTab = ({ user }) => {
             <div className="billing-mode-toggle">
                 <button
                     className={`btn-mode ${billingMode === 'calendar' ? 'active' : ''}`}
+                    disabled={savingPrice}
                     onClick={() => setBillingMode('calendar')}
                 >
                     📅 Calendario y Horas
                 </button>
                 <button
                     className={`btn-mode ${billingMode === 'payments' ? 'active' : ''}`}
+                    disabled={savingPrice}
                     onClick={() => setBillingMode('payments')}
                 >
                     💰 Gestión de Pagos
@@ -2174,9 +2184,7 @@ const BillingTab = ({ user }) => {
                 onClose={() => { setShowRevokeModal(false); setSessionToRevoke(null); }}
                 onConfirm={confirmRevokePriceChange}
                 title="🔄 Revocar Cambio de Precio"
-                message={sessionToRevoke ?
-                    `La sesión volverá a pendiente con el precio original (${formatCurrency(sessionToRevoke.originalPrice || 55)}) y el terapeuta recibirá una notificación.`
-                    : ''}
+                message="Se restablecerá la tarifa vigente en la fecha de la sesión. El estado y el importe del cobro se conservarán."
                 confirmText="Revocar"
                 cancelText="Cancelar"
                 isDanger={true}

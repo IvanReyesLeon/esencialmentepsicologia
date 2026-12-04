@@ -80,7 +80,21 @@
       "permanent": true
     }
   ],
+  "functions": {
+    "api/tariff-page.js": {
+      "includeFiles": "seo-templates/**",
+      "maxDuration": 60
+    }
+  },
   "rewrites": [
+    {
+      "source": "/terapia-online",
+      "destination": "/api/tariff-page?page=terapia-online"
+    },
+    {
+      "source": "/llms-full.txt",
+      "destination": "/api/tariff-page?page=llms-full"
+    },
     {
       "source": "/sitemap.xml",
       "destination": "https://esencialmentepsicologia.onrender.com/sitemap.xml"

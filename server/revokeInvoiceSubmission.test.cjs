@@ -73,6 +73,9 @@ function configureDb({ submission = { therapist_id: 17, month: 8, year: 2026 }, 
                 return { rows: [] };
             }
             if (sql.startsWith('UPDATE invoice_submissions')) return { rows: [], rowCount: 1 };
+            if (sql.startsWith('UPDATE invoice_percentage_notices') || sql.startsWith('UPDATE notifications')) {
+                return { rows: [], rowCount: 0 };
+            }
             throw new Error(`Unexpected SQL in test: ${sql}`);
         },
         release() {

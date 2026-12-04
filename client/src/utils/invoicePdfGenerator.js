@@ -1,5 +1,6 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { calculateInvoiceAmounts } from './invoiceAmounts';
 
 const MONTH_NAMES = [
     'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
@@ -44,7 +45,7 @@ export const generateInvoicePDF = ({
     const doc = new jsPDF();
 
     // 1. Detectar si disponemos de snapshot inmutable (Facturas Nuevas emitidas)
-    const hasSnapshot = Boolean(snapshot && snapshot.version === 1);
+    const hasSnapshot = isImmutableInvoiceSnapshot(snapshot);
 
     // 2. Extraer datos del emisor (Terapeuta) y receptor (Clínica)
     let finalTherapist = {};
@@ -157,31 +158,21 @@ export const generateInvoicePDF = ({
         finalYear = year;
         finalSubmissionDate = submissionDate || new Date().toLocaleDateString('es-ES');
 
-        finalSubtotal = activeSessions.reduce((sum, s) => sum + (s.price || 0), 0);
         finalCenterPercentage = 100 - therapistPercentage;
-        finalCenterAmount = finalSubtotal * (finalCenterPercentage / 100);
-        finalBaseDisponible = finalSubtotal * (therapistPercentage / 100);
         finalIrpfPercentage = irpf;
-        finalIrpfAmount = finalBaseDisponible * (finalIrpfPercentage / 100);
+        const amounts = calculateInvoiceAmounts(activeSessions, finalCenterPercentage, irpf, vatTreatment);
+        finalSubtotal = amounts.subtotal;
+        finalCenterAmount = amounts.centerAmount;
+        finalBaseDisponible = amounts.baseDisponible;
+        finalIrpfAmount = amounts.irpfAmount;
+        finalIvaPercentage = amounts.vatPercentage;
+        finalIvaAmount = amounts.vatAmount;
+        finalTotalFactura = amounts.totalAmount;
 
         if (vatTreatment === 'EXEMPT') {
             isExempt = true;
-            finalIvaPercentage = 0;
-            finalIvaAmount = 0;
             exemptionReasonText = 'Operación exenta de IVA conforme al artículo 20.Uno.3.º de la Ley 37/1992, de 28 de diciembre, del Impuesto sobre el Valor Añadido.';
-        } else if (vatTreatment === 'STANDARD') {
-            isExempt = false;
-            finalIvaPercentage = 21;
-            finalIvaAmount = finalBaseDisponible * 0.21;
-            exemptionReasonText = '';
-        } else {
-            // Si aún no ha seleccionado (o legacy preview)
-            isExempt = false;
-            finalIvaPercentage = 0;
-            finalIvaAmount = 0;
-            exemptionReasonText = '';
         }
-        finalTotalFactura = finalBaseDisponible + finalIvaAmount - finalIrpfAmount;
     }
 
     // =========================================================================
@@ -407,3 +398,8 @@ export const generateInvoicePDF = ({
 
     return doc;
 };
+
+export const isImmutableInvoiceSnapshot = snapshot =>
+    [1, 2].includes(snapshot?.version) &&
+    Array.isArray(snapshot.sessions) &&
+    Boolean(snapshot.financial && typeof snapshot.financial === 'object');

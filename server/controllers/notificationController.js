@@ -10,9 +10,11 @@ exports.getNotifications = async (req, res) => {
         const userId = req.user.id;
 
         const result = await pool.query(
-            `SELECT * FROM notifications 
-             WHERE user_id = $1 
-             ORDER BY created_at DESC 
+            `SELECT m.*, n.month AS invoice_month, n.year AS invoice_year
+             FROM notifications m
+             LEFT JOIN invoice_percentage_notices n ON n.invoice_id = m.invoice_id
+             WHERE m.user_id = $1
+             ORDER BY m.created_at DESC
              LIMIT 50`,
             [userId]
         );

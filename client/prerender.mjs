@@ -3,6 +3,7 @@ import puppeteer from 'puppeteer';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
+import { createRequire } from 'module';
 import { fileURLToPath } from 'url';
 
 // Fix __dirname in ESM
@@ -12,6 +13,25 @@ const __dirname = path.dirname(__filename);
 const PORT = 3333;
 const BASE_URL = `http://localhost:${PORT}`;
 const BUILD_DIR = path.join(__dirname, 'build');
+const TEMPLATE_DIR = path.join(__dirname, 'seo-templates');
+const tariffPage = createRequire(import.meta.url)('./api/tariff-page.js');
+
+// Pages with public tariffs are rendered per request by api/tariff-page.js. They
+// leave the static output, which would otherwise take precedence over the rewrite.
+function publishTariffTemplates() {
+    const pages = [
+        { source: 'terapia-online/index.html', target: 'terapia-online.html', hasSlot: text => tariffPage.CARDS_SLOT.test(text) },
+        { source: 'llms-full.txt', target: 'llms-full.txt', hasSlot: text => text.includes(tariffPage.LLMS_SENTENCE) }
+    ];
+    for (const page of pages) {
+        const source = path.join(BUILD_DIR, page.source);
+        if (!page.hasSlot(fs.readFileSync(source, 'utf8'))) throw new Error(`${page.source} has no tariff slot`);
+        fs.mkdirSync(TEMPLATE_DIR, { recursive: true });
+        fs.copyFileSync(source, path.join(TEMPLATE_DIR, page.target));
+        fs.rmSync(source);
+        console.log(`✅ Tariff template: seo-templates/${page.target}`);
+    }
+}
 const SITE_URL = 'https://www.esencialmentepsicologia.com';
 
 const ROUTES = [
@@ -196,8 +216,11 @@ async function prerender() {
                 page.on('request', (req) => {
                     const resourceType = req.resourceType();
                     const url = req.url();
-                    // Block images, media, fonts, and google maps/analytics to speed up
+                    // Block images, media, fonts, and google maps/analytics to speed up.
+                    // Tariffs are never baked into the static HTML: a change made in
+                    // administration must not wait for a new build.
                     if (
+                        url.includes('/api/pricing') ||
                         ['image', 'media', 'font'].includes(resourceType) ||
                         url.includes('google-analytics') ||
                         url.includes('googletagmanager') ||
@@ -324,6 +347,13 @@ async function prerender() {
             } catch (adminErr) {
                 console.warn(`⚠️ Could not copy ${route}/index.html:`, adminErr.message);
             }
+        }
+
+        try {
+            publishTariffTemplates();
+        } catch (templateError) {
+            console.error('❌ Tariff templates:', templateError.message);
+            process.exit(1);
         }
 
         // Copy vercel.json to build/ for Vercel config

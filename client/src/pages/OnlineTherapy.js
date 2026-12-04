@@ -5,58 +5,7 @@ import { pricingAPI } from '../services/api';
 import { getWhatsAppUrl, getPhoneDisplay, getPhoneTelUrl } from '../config/contactConfig';
 import './OnlineTherapy.css';
 
-const DEFAULT_PRICING = [
-  {
-    session_type_name: 'individual',
-    session_type_display_name: 'Individual',
-    price: '55.00',
-    duration: 60,
-    description: 'Sesión individual de psicoterapia personalizada para adultos y adolescentes.'
-  },
-  {
-    session_type_name: 'couple',
-    session_type_display_name: 'Pareja (60 min)',
-    price: '65.00',
-    duration: 60,
-    description: 'Sesión de terapia de pareja.'
-  },
-  {
-    session_type_name: 'family',
-    session_type_display_name: 'Pareja (90 min)',
-    price: '90.00',
-    duration: 90,
-    description: 'Sesión de terapia de pareja de hora y media.'
-  }
-];
-
-const getCardTitle = (item) => {
-  const duration = parseInt(item.duration, 10);
-  const price = parseFloat(item.price);
-
-  if (duration === 90 || price === 90) {
-    return 'Pareja (90 min)';
-  }
-  if (duration === 60 && (price === 65 || item.session_type_name === 'couple')) {
-    return 'Pareja (60 min)';
-  }
-  if (price === 55 || item.session_type_name === 'individual') {
-    return 'Individual';
-  }
-  return item.session_type_display_name || 'Individual';
-};
-
-const getCardDescription = (item) => {
-  const duration = parseInt(item.duration, 10);
-  const price = parseFloat(item.price);
-
-  if (duration === 90 || price === 90) {
-    return 'Sesión de terapia de pareja de hora y media.';
-  }
-  if (duration === 60 && (price === 65 || item.session_type_name === 'couple')) {
-    return 'Sesión de terapia de pareja.';
-  }
-  return item.description || 'Sesión individual de psicoterapia personalizada para adultos y adolescentes.';
-};
+const formatPrice = new Intl.NumberFormat('es-ES', { maximumFractionDigits: 2 });
 
 const FAQS = [
   {
@@ -77,7 +26,7 @@ const FAQS = [
   },
   {
     question: "¿Cuánto cuesta una sesión de terapia online?",
-    answer: "La tarifa de la sesión individual de 60 minutos es de 55 €. La sesión de pareja de 60 minutos es de 65 € (o 90 € si se opta por sesión de 90 minutos) y la sesión familiar de 90 minutos es de 90 €. Puedes consultar nuestras tarifas actualizadas de forma totalmente transparente."
+    answer: "El precio depende del tipo de sesión y su duración. Las tarifas vigentes se muestran en el apartado Tarifas y Duración de las Sesiones Online."
   },
   {
     question: "¿Se puede realizar terapia EMDR de forma online?",
@@ -94,21 +43,16 @@ const FAQS = [
 ];
 
 const OnlineTherapy = () => {
-  const [pricing, setPricing] = useState(DEFAULT_PRICING);
+  const [pricing, setPricing] = useState([]);
   const [loadingPricing, setLoadingPricing] = useState(true);
 
   useEffect(() => {
     const loadPricing = async () => {
       try {
         const res = await pricingAPI.getAll();
-        if (res.data && Array.isArray(res.data) && res.data.length > 0) {
-          const active = res.data.filter(item => item.is_active !== false);
-          if (active.length > 0) {
-            setPricing(active);
-          }
-        }
+        if (Array.isArray(res.data)) setPricing(res.data.filter(item => item.is_active !== false));
       } catch (err) {
-        console.warn('Usando tarifas por defecto verificadas:', err.message);
+        console.warn('No se pudieron cargar las tarifas:', err.message);
       } finally {
         setLoadingPricing(false);
       }
@@ -119,6 +63,7 @@ const OnlineTherapy = () => {
   const whatsappUrl = getWhatsAppUrl("Hola 👋, he visto vuestra información sobre terapia online y me gustaría saber cómo empezar.");
   const phoneDisplay = getPhoneDisplay(true);
   const phoneUrl = getPhoneTelUrl();
+  const individualRate = pricing.find(item => item.session_type_name === 'individual' && Number(item.duration) === 60);
 
   const structuredData = {
     "@context": "https://schema.org",
@@ -157,13 +102,13 @@ const OnlineTherapy = () => {
           "name": "España"
         },
         "description": "Atención psicológica profesional y confidencial por videollamada para personas de toda España. Terapia individual, de pareja, ansiedad, trauma y EMDR.",
-        "offers": {
+        ...(individualRate && { "offers": {
           "@type": "Offer",
-          "price": "55.00",
+          "price": individualRate.price,
           "priceCurrency": "EUR",
           "availability": "https://schema.org/InStock",
           "url": "https://www.esencialmentepsicologia.com/terapia-online"
-        }
+        } })
       },
       {
         "@type": "BreadcrumbList",
@@ -386,21 +331,27 @@ const OnlineTherapy = () => {
             </p>
           </div>
 
-          <div className="pricing-cards-container">
+          {/* The slot is filled on the server with the live catalog: api/tariff-page.js */}
+          <div className="pricing-cards-container" data-tariff-slot="cards">
+            {pricing.length === 0 && (
+              <p className="text-center tariff-status" role="status" data-tariff-status="">
+                {loadingPricing ? 'Cargando tarifas…' : 'Consulta las tarifas vigentes con nuestro equipo.'}
+              </p>
+            )}
             {pricing.slice(0, 3).map((item, idx) => (
               <div key={item.id || idx} className={`online-price-card ${idx === 0 ? 'featured-card' : ''}`}>
                 {idx === 0 && <span className="featured-ribbon">Más habitual</span>}
                 <div className="card-top">
-                  <h3>{getCardTitle(item)}</h3>
+                  <h3>{item.name || item.session_type_display_name}</h3>
                   <div className="price-tag">
                     <span className="currency">€</span>
-                    <span className="amount">{parseFloat(item.price).toFixed(0)}</span>
+                    <span className="amount">{formatPrice.format(item.price)}</span>
                     <span className="per-session">/ sesión</span>
                   </div>
                   <p className="duration-tag">⏱️ {item.duration} minutos de atención directa</p>
                 </div>
                 <div className="card-body">
-                  <p className="card-desc">{getCardDescription(item)}</p>
+                  {item.description && <p className="card-desc">{item.description}</p>}
                   <ul className="price-features">
                     <li>✓ Psicólogo colegiado asignado a tu caso</li>
                     <li>✓ Plataforma de videollamada cifrada y segura</li>

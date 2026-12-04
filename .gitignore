@@ -104,3 +104,11 @@ server/credentials.json
 .agents/
 .codex/
 AGENTS.md
+
+# Modern Web Guidance skill install (symlink to .agents/skills/ + reproducibility lock).
+# Keep the rest of .claude/ tracked (e.g. .claude/launch.json is legitimate project config).
+.claude/skills/modern-web-guidance
+skills-lock.json
+
+# Local QA build output
+.billing-ui-qa/

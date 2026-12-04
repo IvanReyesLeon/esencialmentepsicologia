@@ -1,27 +1,37 @@
-const {
-    getSessions,
-    getWeeklySummary,
-    getWeeksOfMonth,
-    getRawEvents,
-    detectTherapist,
-    getTherapistMap,
-    isNonBillable
-} = require('../services/calendarService');
+const { getSessions, getWeeklySummary, getWeeksOfMonth } = require('../services/calendarService');
 const { Resend } = require('resend');
 const { getAllTherapists } = require('../models/therapistQueries');
 const pool = require('../config/db');
+const {
+    closePercentageNotice, findUsualPercentage, recordPercentageNotice
+} = require('../services/percentageNotice');
+const { getMadridDate, getMadridDayStart, isCalendarDate } = require('../services/tariffService');
+const {
+    applyBillingPrice, calculateInvoiceAmounts, getCollectedAmount, getRecordedPaymentAmount
+} = require('../services/billingAmounts');
+const {
+    CALENDAR_ID, BillingError, parsePeriod, transaction, lockTherapistBilling,
+    loadPayments, mergePayments, loadCalendarMonth, loadOwnedSession, lockSession, assertSessionNotIssued,
+    assertSessionsNotPreviouslyInvoiced
+} = require('../services/billingSessions');
 
-// Calendar ID - could be moved to env
-const CALENDAR_ID = 'esencialmentepsicologia@gmail.com';
+function respondBillingError(res, error, message) {
+    if (error instanceof BillingError) return res.status(error.status).json({ message: error.message });
+    console.error(message, { code: error.code });
+    return res.status(500).json({ message });
+}
+
+function requestedPeriod(query) {
+    const [year, month] = getMadridDate().split('-').map(Number);
+    return parsePeriod(query.year ?? year, query.month ?? month - 1);
+}
 
 /**
  * Get weeks of a month
  */
 exports.getWeeks = async (req, res) => {
     try {
-        const { year, month } = req.query;
-        const y = parseInt(year) || new Date().getFullYear();
-        const m = parseInt(month) ?? new Date().getMonth();
+        const { year: y, month: m } = requestedPeriod(req.query);
 
         const weeks = getWeeksOfMonth(y, m);
 
@@ -31,8 +41,7 @@ exports.getWeeks = async (req, res) => {
             weeks
         });
     } catch (error) {
-        console.error('Error getting weeks:', error);
-        res.status(500).json({ message: 'Error getting weeks' });
+        return respondBillingError(res, error, 'No se pudieron cargar las semanas.');
     }
 };
 
@@ -41,11 +50,8 @@ exports.getWeeks = async (req, res) => {
  */
 exports.getWeeklySummaryAdmin = async (req, res) => {
     try {
-        const { year, month, week } = req.query;
-
-        const y = parseInt(year) || new Date().getFullYear();
-        const m = parseInt(month) ?? new Date().getMonth();
-        const w = parseInt(week) || 1;
+        const { year: y, month: m } = requestedPeriod(req.query);
+        const w = Number(req.query.week ?? 1);
 
         const weeks = getWeeksOfMonth(y, m);
         const selectedWeek = weeks[w - 1];
@@ -62,58 +68,23 @@ exports.getWeeklySummaryAdmin = async (req, res) => {
             therapists
         );
 
-        // Get payment status from database for these sessions
-        const sessionIds = summary.byTherapist.flatMap(t => t.sessions.map(s => s.id));
+        const sessions = summary.byTherapist.flatMap(therapist => therapist.sessions);
+        const payments = await loadPayments(pool, sessions);
 
-        let payments = [];
-        if (sessionIds.length > 0) {
-            const paymentResult = await pool.query(
-                `SELECT event_id, payment_type, marked_at, therapist_id 
-                 FROM session_payments 
-                 WHERE event_id = ANY($1)`,
-                [sessionIds]
-            );
-            payments = paymentResult.rows;
+        for (const therapist of summary.byTherapist) {
+            therapist.sessions = mergePayments(therapist.sessions, payments);
+            const billable = therapist.sessions.filter(session => !session.isLibre && session.paymentStatus !== 'cancelled');
+            const paid = billable.filter(session => ['cash', 'transfer', 'bizum'].includes(session.paymentStatus));
+            const pending = billable.filter(session => ['pending', 'unpaid'].includes(session.paymentStatus));
+            therapist.totalAmount = billable.reduce((sum, session) => sum + (session.price ?? 0), 0);
+            therapist.paidAmount = paid.reduce((sum, session) =>
+                sum + (session.paidAmount ?? session.price ?? 0), 0);
+            therapist.pendingAmount = pending.reduce((sum, session) => sum + (session.price ?? 0), 0);
+            therapist.paidCount = paid.length;
+            therapist.pendingCount = pending.length;
         }
 
-        // Merge payment data with sessions
-        const paymentMap = {};
-        payments.forEach(p => {
-            paymentMap[p.event_id] = p;
-        });
-
-        summary.byTherapist.forEach(therapist => {
-            let paidAmount = 0;
-            let pendingAmount = 0;
-            let paidCount = 0;
-            let pendingCount = 0;
-
-            therapist.sessions.forEach(session => {
-                const payment = paymentMap[session.id];
-                session.paymentStatus = payment ? payment.payment_type : 'pending';
-                session.markedAt = payment?.marked_at || null;
-
-                if (payment && ['cash', 'transfer', 'bizum'].includes(payment.payment_type)) {
-                    paidAmount += session.price;
-                    paidCount++;
-                } else if (!payment || payment.payment_type === 'pending' || payment.payment_type === 'unpaid') {
-                    if (payment && payment.payment_type === 'cancelled') {
-                        // Do nothing for cancelled
-                    } else {
-                        pendingAmount += session.price;
-                        pendingCount++;
-                    }
-                }
-                // Cancelled sessions are neither paid nor pending for totals
-            });
-
-            therapist.paidAmount = paidAmount;
-            therapist.pendingAmount = pendingAmount;
-            therapist.paidCount = paidCount;
-            therapist.pendingCount = pendingCount;
-        });
-
-        // Calculate totals
+        summary.summary.totalAmount = summary.byTherapist.reduce((sum, t) => sum + t.totalAmount, 0);
         summary.summary.paidAmount = summary.byTherapist.reduce((sum, t) => sum + t.paidAmount, 0);
         summary.summary.pendingAmount = summary.byTherapist.reduce((sum, t) => sum + t.pendingAmount, 0);
         summary.summary.paidSessions = summary.byTherapist.reduce((sum, t) => sum + t.paidCount, 0);
@@ -128,8 +99,7 @@ exports.getWeeklySummaryAdmin = async (req, res) => {
         });
 
     } catch (error) {
-        console.error('Weekly summary error:', error);
-        res.status(500).json({ message: 'Error getting weekly summary' });
+        return respondBillingError(res, error, 'No se pudo cargar el resumen semanal.');
     }
 };
 
@@ -139,7 +109,6 @@ exports.getWeeklySummaryAdmin = async (req, res) => {
 exports.getTherapistSessions = async (req, res) => {
     try {
         const { therapist_id } = req.user;
-        const { year, month, week } = req.query;
 
         if (!therapist_id) {
             return res.status(400).json({ message: 'User is not linked to a therapist profile' });
@@ -147,15 +116,14 @@ exports.getTherapistSessions = async (req, res) => {
 
         // Get therapist info
         const therapists = await getAllTherapists();
-        const me = therapists.find(t => t.id === therapist_id);
+        const me = therapists.find(t => String(t.id) === String(therapist_id));
 
         if (!me) {
             return res.status(400).json({ message: 'Therapist profile not found' });
         }
 
-        const y = parseInt(year) || new Date().getFullYear();
-        const m = parseInt(month) ?? new Date().getMonth();
-        const w = parseInt(week) || 1;
+        const { year: y, month: m } = requestedPeriod(req.query);
+        const w = Number(req.query.week ?? 1);
 
         const weeks = getWeeksOfMonth(y, m);
         const selectedWeek = weeks[w - 1];
@@ -172,52 +140,13 @@ exports.getTherapistSessions = async (req, res) => {
             null // No filter - we'll filter by therapistId below
         );
 
-        // Filter sessions by therapistId (from /nombre/ detection)
-        const sessions = allSessions.filter(s => s.therapistId === therapist_id);
-
-        // Get payment status
-        const sessionIds = sessions.map(s => s.id);
-        let payments = [];
-        if (sessionIds.length > 0) {
-            const paymentResult = await pool.query(
-                `SELECT event_id, payment_type, marked_at, reviewed_at 
-                 FROM session_payments 
-                 WHERE event_id = ANY($1) AND therapist_id = $2`,
-                [sessionIds, therapist_id]
-            );
-            payments = paymentResult.rows;
-        }
-
-        const paymentMap = {};
-        payments.forEach(p => {
-            paymentMap[p.event_id] = p;
-        });
-
-        let paidAmount = 0;
-        let pendingAmount = 0;
-        let paidSessions = 0;
-        let pendingSessions = 0;
-        let billableSessions = 0;
-
-        sessions.forEach(session => {
-            const payment = paymentMap[session.id];
-            session.paymentStatus = payment ? payment.payment_type : 'pending';
-            session.markedAt = payment?.marked_at || null;
-            session.reviewedAt = payment?.reviewed_at || null;
-
-            // Solo contar sesiones facturables (precio > 0 y no canceladas)
-            if (session.price > 0 && session.paymentStatus !== 'cancelled') {
-                billableSessions++;
-                if (payment && ['cash', 'transfer', 'bizum'].includes(payment.payment_type)) {
-                    paidAmount += session.price;
-                    paidSessions++;
-                } else {
-                    // Pending or Unpaid
-                    pendingAmount += session.price;
-                    pendingSessions++;
-                }
-            }
-        });
+        const owned = allSessions.filter(session => String(session.therapistId) === String(therapist_id));
+        const sessions = mergePayments(owned, await loadPayments(pool, owned));
+        const billable = sessions.filter(session => !session.isLibre && session.paymentStatus !== 'cancelled');
+        const paid = billable.filter(session => ['cash', 'transfer', 'bizum'].includes(session.paymentStatus));
+        const pending = billable.filter(session => ['pending', 'unpaid'].includes(session.paymentStatus));
+        const paidAmount = paid.reduce((sum, session) => sum + (session.paidAmount ?? session.price ?? 0), 0);
+        const pendingAmount = pending.reduce((sum, session) => sum + (session.price ?? 0), 0);
 
         res.json({
             therapist: me.full_name,
@@ -227,18 +156,17 @@ exports.getTherapistSessions = async (req, res) => {
             },
             sessions,
             summary: {
-                totalSessions: billableSessions, // Solo facturables
-                paidSessions,
-                pendingSessions,
-                totalAmount: sessions.filter(s => s.price > 0).reduce((sum, s) => sum + s.price, 0),
+                totalSessions: billable.length,
+                paidSessions: paid.length,
+                pendingSessions: pending.length,
+                totalAmount: billable.reduce((sum, session) => sum + (session.price ?? 0), 0),
                 paidAmount,
                 pendingAmount
             }
         });
 
     } catch (error) {
-        console.error('Therapist sessions error:', error);
-        res.status(500).json({ message: 'Error getting sessions' });
+        return respondBillingError(res, error, 'No se pudieron cargar las sesiones semanales.');
     }
 };
 
@@ -249,616 +177,215 @@ exports.getGlobalSessions = async (req, res) => {
     try {
         const { therapist_id, role } = req.user;
         const { targetTherapistId, startDate, endDate } = req.query;
-
-        let queryTherapistId = therapist_id;
-        if (role === 'admin' && targetTherapistId) {
-            queryTherapistId = targetTherapistId; // Admin viewing specific therapist
-        } else if (role === 'admin' && !targetTherapistId) {
-            queryTherapistId = null; // Admin viewing ALL (processed below)
+        if (role !== 'admin' && !therapist_id) {
+            throw new BillingError(403, 'Se requiere un perfil de terapeuta.');
         }
 
-        // Parse dates
-        const start = startDate ? new Date(startDate) : new Date(new Date().getFullYear(), 0, 1);
-        const end = endDate ? new Date(endDate) : new Date(new Date().getFullYear(), 11, 31);
-
-        // Ensure end date covers the full day (23:59:59.999)
-        // Without this, '2026-03-31' becomes midnight UTC and excludes all events on that day
-        end.setUTCHours(23, 59, 59, 999);
-
-        // Calculate ISO strings for Google Calendar
-        const timeMin = start.toISOString();
-        const timeMax = end.toISOString();
-
-        // 1. Fetch from Google Calendar (using service)
-        const events = await getRawEvents(start, end);
-
-        // 2. Fetch payments from DB
-        // 2. Fetch payments from DB
-        const paymentsRes = await pool.query(`SELECT * FROM session_payments`);
-        const paymentsMap = {};
-        paymentsRes.rows.forEach(p => {
-            paymentsMap[p.event_id] = p;
-        });
-
-        const therapistMap = await getTherapistMap();
-
-        // 3. Process events
-        const processedSessions = events
-            .map(event => {
-                // Detect therapist using dynamic map
-                const detected = detectTherapist(event.summary || '', therapistMap);
-                if (!detected && !process.env.IncludeUnknown) return null; // Skip if strict
-
-                // Filter out "Anna"
-                if ((event.summary || '').toLowerCase().includes('anna')) return null;
-
-                const sessionTherapistId = detected ? detected.id : 'unknown';
-                const sessionTherapistName = detected ? detected.name : 'Desconocido';
-                const sessionColor = detected ? detected.color : event.colorId;
-
-                // Create session object
-                const session = {
-                    id: event.id,
-                    title: event.summary,
-                    start: event.start.dateTime || event.start.date,
-                    end: event.end.dateTime || event.end.date,
-                    date: (event.start.dateTime || event.start.date).split('T')[0],
-                    therapistId: sessionTherapistId,
-                    therapistName: sessionTherapistName,
-                    therapistColor: sessionColor,
-                    description: event.description
-                };
-
-                // Filter by Requested Therapist
-                if (queryTherapistId && String(session.therapistId) !== String(queryTherapistId)) {
-                    return null;
-                }
-
-                // Skip 'Unknown' if we only want assigned
-                if (sessionTherapistId === 'unknown') return null;
-
-                // Strict date filtering
-                const sDate = new Date(event.start.dateTime || event.start.date);
-                const eDate = new Date(end);
-                eDate.setHours(23, 59, 59, 999);
-                const stDate = new Date(start);
-                stDate.setHours(0, 0, 0, 0);
-
-                if (sDate < stDate || sDate > eDate) {
-                    return null; // Out of range
-                }
-
-                // Check non-billable (libre, anulada, no disponible)
-                const titleLower = (session.title || '').toLowerCase();
-                if (titleLower.includes('libre') || titleLower.includes('anulada') || titleLower.includes('no disponible')) {
-                    session.isLibre = true;
-                    session.price = 0;
-                } else {
-                    session.isLibre = false;
-                    session.price = 55; // Default price
-                }
-
-                // Attach Payment Info
-                if (paymentsMap[session.id]) {
-                    const payment = paymentsMap[session.id];
-                    session.paymentStatus = payment.payment_type;
-                    session.paidAt = payment.marked_at;
-                    session.markedAt = payment.marked_at; // For 24h window calculation
-                    session.paymentDate = payment.payment_date;
-                    session.reviewedAt = payment.reviewed_at || null; // Admin review status
-                    // Include price modification info
-                    session.originalPrice = payment.original_price || session.price;
-                    session.modifiedPrice = payment.modified_price || null;
-                    // Use modified price if available
-                    if (payment.modified_price !== null && payment.modified_price !== undefined) {
-                        session.price = parseFloat(payment.modified_price);
-                    } else if (payment.original_price !== null && payment.original_price !== undefined) {
-                        session.price = parseFloat(payment.original_price);
-                    }
-                } else {
-                    session.paymentStatus = 'pending';
-                    session.originalPrice = session.price;
-                    session.modifiedPrice = null;
-                    session.reviewedAt = null;
-                }
-
-                return session;
-            })
-            .filter(Boolean) // Remove nulls
-            .sort((a, b) => new Date(b.date) - new Date(a.date)); // Newest first
-
-        res.json({ sessions: processedSessions });
-
+        const year = getMadridDate(new Date()).slice(0, 4);
+        const first = startDate || `${year}-01-01`;
+        const last = endDate || `${year}-12-31`;
+        if (!isCalendarDate(first) || !isCalendarDate(last) || first > last) {
+            throw new BillingError(400, 'Intervalo de fechas no válido.');
+        }
+        const start = getMadridDayStart(first);
+        const nextDay = new Date(`${last}T00:00:00Z`);
+        nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+        const end = getMadridDayStart(nextDay.toISOString().slice(0, 10));
+        const therapistId = role === 'admin' ? targetTherapistId : therapist_id;
+        const events = await getSessions(CALENDAR_ID, start, end, null);
+        const inRange = events.filter(session => session.date >= first && session.date <= last);
+        const sessions = inRange.filter(session => session.therapistId &&
+            (!therapistId || String(session.therapistId) === String(therapistId)));
+        const priced = mergePayments(sessions, await loadPayments(pool, sessions));
+        // Sessions nobody owns yet are listed apart for administration, outside every total.
+        const unassigned = role === 'admin' && !therapistId
+            ? inRange.filter(session => !session.therapistId && !session.isLibre)
+                .map(({ id, title, date, startTime, durationMinutes }) => ({ id, title, date, startTime, durationMinutes }))
+            : [];
+        return res.json({ sessions: priced.sort((a, b) => Date.parse(b.start) - Date.parse(a.start)), unassigned });
     } catch (error) {
-        console.error('Error fetching global sessions:', error);
-        res.status(500).json({ message: 'Error fetching sessions' });
+        return respondBillingError(res, error, 'No se pudieron cargar las sesiones.');
     }
 };
 
 exports.markSessionPaid = async (req, res) => {
     try {
-        const { therapist_id, role } = req.user;
-        const { eventId } = req.params;
-        const {
-            paymentType,
-            paymentDate,
-            // New fields for session history
-            sessionDate,
-            sessionTitle,
-            originalPrice,
-            modifiedPrice,
-            targetTherapistId // Admin can specify the therapist
-        } = req.body; // 'transfer' | 'cash' | 'cancelled' | 'unpaid' | null
-
-        if (!eventId) {
-            return res.status(400).json({ message: 'Event ID required' });
+        const { paymentType, paymentDate } = req.body;
+        if (![null, 'pending', 'unpaid', 'cancelled', 'cash', 'transfer', 'bizum'].includes(paymentType)) {
+            throw new BillingError(400, 'Estado de pago no válido.');
         }
-
-        // Get existing payment status for audit log AND therapist_id
-        const existingPaymentResult = await pool.query(
-            `SELECT payment_type, original_price, modified_price, marked_at, therapist_id FROM session_payments WHERE event_id = $1`,
-            [eventId]
-        );
-        const existingRecord = existingPaymentResult.rows[0];
-        const oldStatus = existingRecord?.payment_type || 'pending';
-
-        // Determine therapist ID: from request, from user, or from existing record
-        let effectiveTherapistId = targetTherapistId || therapist_id || existingRecord?.therapist_id;
-
-        // For non-admin users, require therapist_id
-        if (!effectiveTherapistId && role !== 'admin') {
-            return res.status(400).json({ message: 'User is not linked to a therapist profile' });
-        }
-
-        // For admin creating new record without therapist info, require targetTherapistId
-        // But if modifying existing record, use its therapist_id
-        if (!effectiveTherapistId && role === 'admin') {
-            if (!existingRecord) {
-                return res.status(400).json({ message: 'Debes especificar el terapeuta para crear un nuevo registro de pago.' });
+        if (paymentDate && !isCalendarDate(paymentDate)) throw new BillingError(400, 'Fecha de pago no válida.');
+        const session = await loadOwnedSession(req);
+        await transaction(async client => {
+            const payment = await lockSession(client, session);
+            await assertSessionNotIssued(client, session, payment);
+            const oldStatus = payment?.payment_type ?? 'pending';
+            if (req.user.role !== 'admin' && ['cash', 'transfer', 'bizum'].includes(oldStatus) &&
+                (!payment.marked_at || Date.now() - new Date(payment.marked_at).getTime() > 86400000)) {
+                throw new BillingError(403, 'Han pasado más de 24 horas desde que marcaste esta sesión.');
             }
-            // If here, we have existingRecord but its therapist_id is null - use first one from session_payments as fallback
-            effectiveTherapistId = existingRecord.therapist_id || 1; // Fallback to 1 if somehow null
-        }
 
-        // Check permissions: Therapists have limited edit rights
-        if (req.user.role !== 'admin') {
-            // Therapists can always edit: pending, cancelled, unpaid
-            const alwaysEditableStatuses = ['pending', 'cancelled', 'unpaid'];
-
-            if (!alwaysEditableStatuses.includes(oldStatus)) {
-                // For paid statuses (transfer, cash), check 24h window
-                const markedAt = existingRecord?.marked_at;
-                if (markedAt) {
-                    const hoursElapsed = (Date.now() - new Date(markedAt).getTime()) / (1000 * 60 * 60);
-                    if (hoursElapsed > 24) {
-                        return res.status(403).json({
-                            message: 'Han pasado más de 24 horas desde que marcaste esta sesión. Contacta con el administrador para cambiarla.'
-                        });
-                    }
-                } else {
-                    // No marked_at means it was never marked as paid, should be pending
-                    return res.status(403).json({ message: 'No tienes permiso para modificar esta sesión.' });
-                }
+            const newStatus = paymentType ?? 'pending';
+            const priced = applyBillingPrice(session, payment);
+            const newPaid = ['cash', 'transfer', 'bizum'].includes(newStatus);
+            const collected = newPaid ? getCollectedAmount(payment) ?? priced.price : null;
+            if (newPaid && (collected == null || session.isLibre)) {
+                throw new BillingError(409, 'La sesión debe tener un precio válido antes de registrar el pago.');
             }
-        }
 
-        if (paymentType === null || paymentType === 'pending') {
-            // Remove payment record
-            await pool.query(
-                `DELETE FROM session_payments WHERE event_id = $1`,
-                [eventId]
+            await client.query(
+                `INSERT INTO session_payments
+                    (event_id, therapist_id, payment_type, marked_at, payment_date,
+                     session_date, session_title, original_price, amount, billing_use_tariff, billing_frozen_price)
+                 VALUES ($1, $2, $3, NOW(), $4, $5, $6, $7, $8, true, $9)
+                 ON CONFLICT (event_id) DO UPDATE SET payment_type = EXCLUDED.payment_type,
+                    marked_at = NOW(),
+                    payment_date = CASE WHEN EXCLUDED.payment_type IS DISTINCT FROM session_payments.payment_type
+                        THEN EXCLUDED.payment_date
+                        ELSE COALESCE(EXCLUDED.payment_date, session_payments.payment_date) END,
+                    reviewed_at = CASE WHEN EXCLUDED.payment_type IS DISTINCT FROM session_payments.payment_type
+                        THEN NULL ELSE session_payments.reviewed_at END,
+                    reviewed_by = CASE WHEN EXCLUDED.payment_type IS DISTINCT FROM session_payments.payment_type
+                        THEN NULL ELSE session_payments.reviewed_by END,
+                    billing_frozen_price = EXCLUDED.billing_frozen_price,
+                    amount = CASE WHEN EXCLUDED.payment_type IN ('cash', 'transfer', 'bizum')
+                        THEN COALESCE(EXCLUDED.amount, session_payments.amount)
+                        ELSE session_payments.amount END,
+                    session_date = EXCLUDED.session_date,
+                    original_price = COALESCE(session_payments.original_price, EXCLUDED.original_price)`,
+                [session.id, session.therapistId, newStatus, paymentDate || null, session.date,
+                    session.title || null, priced.originalPrice, collected, newPaid ? priced.originalPrice : null]
             );
-        } else {
-            // Upsert payment record with session history data
-            await pool.query(
-                `INSERT INTO session_payments (
-                    event_id, therapist_id, payment_type, marked_at, payment_date,
-                    session_date, session_title, original_price, modified_price
-                )
-                 VALUES ($1, $2, $3, NOW(), $4, $5, $6, $7, $8)
-                 ON CONFLICT (event_id) 
-                 DO UPDATE SET 
-                    payment_type = $3, 
-                    marked_at = NOW(), 
-                    payment_date = $4,
-                    session_date = COALESCE($5, session_payments.session_date),
-                    session_title = COALESCE($6, session_payments.session_title),
-                    original_price = COALESCE($7, session_payments.original_price),
-                    modified_price = COALESCE($8, session_payments.modified_price)`,
-                [
-                    eventId,
-                    effectiveTherapistId,
-                    paymentType,
-                    paymentDate || null,
-                    sessionDate || null,
-                    sessionTitle || null,
-                    originalPrice || 55.00,
-                    modifiedPrice || null
-                ]
+
+            await client.query(
+                `INSERT INTO payment_audit_log
+                    (event_id, user_id, action, old_status, new_status, payment_date)
+                 VALUES ($1, $2, $3, $4, $5, $6)`,
+                [session.id, req.user.id, newStatus === 'pending' ? 'reverted' :
+                    oldStatus === 'pending' ? 'marked_paid' : 'changed', oldStatus, newStatus, paymentDate || null]
             );
-        }
-
-        // Log the change in audit table
-        const action = paymentType === 'pending' || paymentType === null ? 'reverted' :
-            oldStatus === 'pending' ? 'marked_paid' : 'changed';
-
-        await pool.query(`
-            INSERT INTO payment_audit_log 
-            (event_id, user_id, action, old_status, new_status, payment_date)
-            VALUES ($1, $2, $3, $4, $5, $6)
-        `, [
-            eventId,
-            req.user.id,
-            action,
-            oldStatus,
-            paymentType || 'pending',
-            paymentDate || null
-        ]);
-
-        res.json({ success: true, eventId, paymentType });
-
+        });
+        return res.json({ success: true, eventId: session.id, paymentType });
     } catch (error) {
-        console.error('Mark paid error:', error);
-        res.status(500).json({ message: 'Error marking session' });
+        return respondBillingError(res, error, 'No se pudo actualizar el estado de pago.');
     }
 };
 
-/**
- * Update session price (before marking payment status)
- * - Therapist can modify price of their own sessions
- * - Admin can reset price of any session
- * - Both actions create notifications
- */
-exports.updateSessionPrice = async (req, res) => {
+async function changeSessionPrice(req, res, reset) {
     try {
-        const { therapist_id, role, id: userId } = req.user;
-        const { eventId } = req.params;
-        const {
-            modifiedPrice,
-            resetToOriginal,
-            sessionDate,
-            sessionTitle,
-            originalPrice,
-            targetTherapistId // For admin to specify which therapist's session
-        } = req.body;
-
-        if (!eventId) {
-            return res.status(400).json({ message: 'Event ID required' });
+        const amount = req.body.modifiedPrice;
+        if (!reset && (typeof amount !== 'number' || !Number.isFinite(amount) ||
+            amount < 0 || amount > 99999999.99 || Number(amount.toFixed(2)) !== amount)) {
+            throw new BillingError(400, 'Introduce un importe válido con un máximo de dos decimales.');
         }
 
-        // Determine the therapist ID to use
-        const effectiveTherapistId = role === 'admin' && targetTherapistId
-            ? targetTherapistId
-            : therapist_id;
-
-        if (!effectiveTherapistId) {
-            return res.status(400).json({ message: 'Therapist ID required' });
+        const session = await loadOwnedSession(req);
+        if (session.isLibre || (reset && session.price == null)) {
+            throw new BillingError(409, 'La sesión no tiene una tarifa aplicable que pueda restablecerse.');
         }
 
-        // Get existing record
-        const existingResult = await pool.query(
-            `SELECT * FROM session_payments WHERE event_id = $1`,
-            [eventId]
-        );
-        const existingRecord = existingResult.rows[0];
+        const priced = await transaction(async client => {
+            const payment = await lockSession(client, session);
+            await assertSessionNotIssued(client, session, payment);
+            if (payment?.payment_type === 'cancelled') throw new BillingError(409, 'La sesión está anulada.');
 
-        // Check if session already has a payment status (not pending/unpaid)
-        // Allow price edit for pending and unpaid (unpaid might be due to wrong price)
-        const editableStatuses = ['pending', 'unpaid', null, undefined];
-        if (existingRecord && !editableStatuses.includes(existingRecord.payment_type)) {
-            return res.status(403).json({
-                message: 'No se puede modificar el precio de una sesión que ya tiene estado de pago asignado.'
-            });
-        }
-
-        const oldPrice = existingRecord?.modified_price || existingRecord?.original_price || 55.00;
-        const newPrice = resetToOriginal ? null : modifiedPrice;
-        const effectiveOriginalPrice = originalPrice || existingRecord?.original_price || 55.00;
-
-        // Upsert the session payment record with the new price
-        await pool.query(
-            `INSERT INTO session_payments (
-                event_id, therapist_id, payment_type, 
-                session_date, session_title, original_price, modified_price
-            )
-             VALUES ($1, $2, 'pending', $3, $4, $5, $6)
-             ON CONFLICT (event_id) 
-             DO UPDATE SET 
-                modified_price = $6,
-                session_date = COALESCE($3, session_payments.session_date),
-                session_title = COALESCE($4, session_payments.session_title),
-                original_price = COALESCE($5, session_payments.original_price),
-                updated_at = NOW()`,
-            [
-                eventId,
-                effectiveTherapistId,
-                sessionDate || null,
-                sessionTitle || null,
-                effectiveOriginalPrice,
-                newPrice
-            ]
-        );
-
-        // Get therapist name for notification
-        const therapistResult = await pool.query(
-            `SELECT full_name FROM therapists WHERE id = $1`,
-            [effectiveTherapistId]
-        );
-        const therapistName = therapistResult.rows[0]?.full_name || 'Terapeuta';
-
-        // Format date for notification
-        const formattedDate = sessionDate
-            ? new Date(sessionDate).toLocaleDateString('es-ES')
-            : 'fecha desconocida';
-
-        // Create notifications based on who made the change
-        if (role === 'admin') {
-            // Admin changed price → Notify the therapist
-            const userResult = await pool.query(
-                `SELECT id FROM users WHERE therapist_id = $1`,
-                [effectiveTherapistId]
-            );
-            const targetUserId = userResult.rows[0]?.id;
-
-            if (targetUserId) {
-                const message = resetToOriginal
-                    ? `El administrador ha restablecido el precio de tu sesión del ${formattedDate} al precio original (${effectiveOriginalPrice}€).`
-                    : `El administrador ha modificado el precio de tu sesión del ${formattedDate} de ${oldPrice}€ a ${modifiedPrice}€.`;
-
-                await pool.query(
-                    `INSERT INTO notifications (user_id, message, type) VALUES ($1, $2, 'info')`,
-                    [targetUserId, message]
-                );
+            const previous = applyBillingPrice(session, payment);
+            if ((reset && payment?.billing_use_tariff && payment.billing_price_override == null &&
+                    previous.price === session.price) ||
+                (!reset && previous.modifiedPrice === amount)) {
+                return previous;
             }
-        } else {
-            // Therapist changed price → Notify all admins
-            const adminResult = await pool.query(
-                `SELECT u.id FROM users u 
-                 JOIN roles r ON u.role_id = r.id 
-                 WHERE r.name = 'admin'`
+
+            const { rows } = await client.query(
+                `INSERT INTO session_payments
+                    (event_id, therapist_id, payment_type, session_date, original_price,
+                     billing_price_override, billing_use_tariff, billing_frozen_price)
+                 VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7)
+                 ON CONFLICT (event_id) DO UPDATE SET
+                    billing_price_override = EXCLUDED.billing_price_override,
+                    billing_use_tariff = EXCLUDED.billing_use_tariff,
+                    billing_frozen_price = CASE WHEN EXCLUDED.billing_use_tariff
+                        THEN EXCLUDED.billing_frozen_price ELSE session_payments.billing_frozen_price END,
+                    updated_at = NOW()
+                 RETURNING *`,
+                [session.id, session.therapistId, session.date, previous.originalPrice, reset ? null : amount, reset,
+                    reset && ['cash', 'transfer', 'bizum'].includes(previous.paymentStatus) ? session.price : null]
+            );
+            const result = applyBillingPrice(session, rows[0]);
+            await client.query(
+                `INSERT INTO payment_audit_log (event_id, user_id, action, old_status, new_status, old_price, new_price)
+                 VALUES ($1, $2, $3, $4, $4, $5, $6)`,
+                [session.id, req.user.id, reset ? 'price_reset' : 'price_updated',
+                    previous.paymentStatus, previous.price, result.price]
             );
 
-            const message = resetToOriginal
-                ? `${therapistName} ha restablecido el precio de su sesión del ${formattedDate} al precio original (${effectiveOriginalPrice}€).`
-                : `${therapistName} ha modificado el precio de su sesión del ${formattedDate} de ${effectiveOriginalPrice}€ a ${modifiedPrice}€.`;
-
-            for (const admin of adminResult.rows) {
-                await pool.query(
-                    `INSERT INTO notifications (user_id, message, type) VALUES ($1, $2, 'warning')`,
-                    [admin.id, message]
-                );
-            }
-        }
-
-        res.json({
-            success: true,
-            eventId,
-            originalPrice: effectiveOriginalPrice,
-            modifiedPrice: newPrice,
-            resetToOriginal: !!resetToOriginal
+            const message = `Se ha ${reset ? 'restablecido' : 'actualizado'} la tarifa de facturación de una sesión del ${session.date}, de ${previous.price ?? 'sin tarifa'} a ${result.price} €.`;
+            await client.query(
+                `INSERT INTO notifications (user_id, message, type)
+                 SELECT u.id, $1, 'info'
+                 FROM users u LEFT JOIN roles r ON r.id = u.role_id
+                 WHERE u.role = 'admin' OR r.name = 'admin' OR ($2::boolean AND u.therapist_id = $3)`,
+                [message, req.user.role === 'admin', session.therapistId]
+            );
+            return result;
         });
 
+        const { price, originalPrice, modifiedPrice, tariffPrice, paidAmount } = priced;
+        return res.json({ success: true, eventId: session.id, price, originalPrice, modifiedPrice,
+            tariffPrice, paidAmount, resetToOriginal: reset });
     } catch (error) {
-        console.error('Update session price error:', error);
-        res.status(500).json({ message: 'Error updating session price' });
+        return respondBillingError(res, error, 'No se pudo actualizar el precio de la sesión.');
     }
+}
+
+exports.updateSessionPrice = (req, res) => changeSessionPrice(req, res, req.body.resetToOriginal === true);
+
+exports.revokePriceChange = (req, res) => {
+    if (req.user.role !== 'admin') return res.status(403).json({ message: 'Solo el administrador puede restablecer este precio.' });
+    return changeSessionPrice(req, res, true);
 };
 
-/**
- * Admin: Revoke price change and reset session to pending
- * This resets modified_price to null and payment status to pending
- */
-exports.revokePriceChange = async (req, res) => {
-    try {
-        const { role } = req.user;
-        const { eventId } = req.params;
-        const { sessionDate, sessionTitle, originalPrice, targetTherapistId } = req.body;
-
-        // Only admin can revoke
-        if (role !== 'admin') {
-            return res.status(403).json({ message: 'Solo el administrador puede revocar cambios de precio.' });
-        }
-
-        if (!eventId) {
-            return res.status(400).json({ message: 'Event ID required' });
-        }
-
-        // Check if session exists and has modified price
-        const existingResult = await pool.query(
-            `SELECT * FROM session_payments WHERE event_id = $1`,
-            [eventId]
-        );
-
-        if (existingResult.rows.length === 0) {
-            return res.status(404).json({ message: 'No se encontró la sesión en el registro de pagos.' });
-        }
-
-        const existingPayment = existingResult.rows[0];
-        const oldModifiedPrice = existingPayment.modified_price;
-        const therapistId = existingPayment.therapist_id || targetTherapistId;
-
-        // Reset: set modified_price to null, restore original_price (fix inconsistencies) and payment_type to pending
-        await pool.query(
-            `UPDATE session_payments 
-             SET modified_price = NULL, 
-                 original_price = $2,
-                 payment_type = 'pending',
-                 payment_date = NULL,
-                 marked_at = NOW()
-             WHERE event_id = $1`,
-            [eventId, originalPrice || 55] // Default to 55 if missing
-        );
-
-        // Notify the therapist
-        if (therapistId) {
-            // Get user linked to this therapist
-            const userResult = await pool.query(
-                `SELECT id FROM users WHERE therapist_id = $1`,
-                [therapistId]
-            );
-
-            // Format date for notification
-            const formattedDate = sessionDate
-                ? new Date(sessionDate).toLocaleDateString('es-ES')
-                : 'fecha desconocida';
-
-            const message = `El administrador ha revocado el cambio de precio de tu sesión del ${formattedDate}. La sesión ha vuelto a pendiente con el precio original (${originalPrice || 55}€). Por favor, revísala.`;
-
-            for (const user of userResult.rows) {
-                await pool.query(
-                    `INSERT INTO notifications (user_id, message, type) VALUES ($1, $2, 'warning')`,
-                    [user.id, message]
-                );
-            }
-        }
-
-        // Log the action (simplified to avoid column issues)
-        try {
-            await pool.query(`
-                INSERT INTO payment_audit_log 
-                (event_id, user_id, action, old_status, new_status)
-                VALUES ($1, $2, 'price_revoked', $3, 'pending')
-            `, [
-                eventId,
-                req.user.id,
-                existingPayment.payment_type || 'unknown'
-            ]);
-        } catch (logError) {
-            console.error('Audit log failed (non-blocking):', logError.message);
-        }
-
-        res.json({
-            success: true,
-            eventId,
-            message: 'Cambio de precio revocado. La sesión ha vuelto a pendiente.'
-        });
-
-    } catch (error) {
-        console.error('Revoke price change error:', error);
-        res.status(500).json({ message: 'Error al revocar cambio de precio' });
-    }
-};
-
-/**
- * Get monthly sessions for a therapist (for invoice generation)
- */
 exports.getMonthlyTherapistSessions = async (req, res) => {
     try {
         const { therapist_id } = req.user;
-        const { year, month } = req.query;
-
-        if (!therapist_id) {
-            return res.status(400).json({ message: 'User is not linked to a therapist profile' });
-        }
-
-        // Get therapist info
-        const therapists = await getAllTherapists();
-        const me = therapists.find(t => t.id === therapist_id);
-
-        if (!me) {
-            return res.status(400).json({ message: 'Therapist profile not found' });
-        }
-
-        const y = parseInt(year) || new Date().getFullYear();
-        const m = parseInt(month) ?? new Date().getMonth();
-
-        // Calculate month range
-        const startDate = new Date(y, m, 1);
-        const endDate = new Date(y, m + 1, 0, 23, 59, 59); // Last day of month
-
-        // Get ALL sessions for the month (no colorId filter)
-        const allSessions = await getSessions(
-            CALENDAR_ID,
-            startDate,
-            endDate,
-            null // No filter - we'll filter by therapistId below
+        if (!therapist_id) throw new BillingError(400, 'Se requiere un perfil de terapeuta.');
+        const period = parsePeriod(req.query.year, req.query.month);
+        const issued = await pool.query(
+            'SELECT invoice_snapshot FROM invoice_submissions WHERE therapist_id = $1 AND year = $2 AND month = $3',
+            [therapist_id, period.year, period.month]
         );
-
-        // Filter sessions by therapistId
-        const sessions = allSessions.filter(s => s.therapistId === therapist_id);
-
-        // Get payment status
-        const sessionIds = sessions.map(s => s.id);
-        let payments = [];
-        if (sessionIds.length > 0) {
-            const paymentResult = await pool.query(
-                `SELECT event_id, payment_type, marked_at, original_price, modified_price 
-                 FROM session_payments 
-                 WHERE event_id = ANY($1) AND therapist_id = $2`,
-                [sessionIds, therapist_id]
-            );
-            payments = paymentResult.rows;
-        }
-
-        const paymentMap = {};
-        payments.forEach(p => {
-            paymentMap[p.event_id] = p;
-        });
-
-        let totalAmount = 0;
-        let pendingCount = 0;
-        const billableSessions = [];
-
-        sessions.forEach(session => {
-            const payment = paymentMap[session.id];
-
-            if (payment) {
-                // If payment record exists, source of truth is DB
-                // Start with recorded original price
-                if (payment.original_price) {
-                    session.price = parseFloat(payment.original_price);
-                }
-
-                // Override if modified price exists
-                if (payment.modified_price) {
-                    session.price = parseFloat(payment.modified_price);
-                }
-
-                session.paymentStatus = payment.payment_type;
-                session.markedAt = payment.marked_at || null;
-            } else {
-                session.paymentStatus = 'pending';
-                session.markedAt = null;
-            }
-
-            // Only count billable sessions (price > 0 and not cancelled/free)
-            if (session.price > 0 && session.paymentStatus !== 'cancelled' && !session.isLibre) {
-                billableSessions.push(session);
-                totalAmount += session.price;
-
-                // Check if pending or unpaid (both block invoice)
-                if (session.paymentStatus === 'pending' || session.paymentStatus === 'unpaid') {
-                    pendingCount++;
-                }
-            }
-        });
-
-        // If there are pending/unpaid sessions, return info with hasPending flag (200 OK to avoid console errors)
-        if (pendingCount > 0) {
+        const snapshot = issued.rows[0]?.invoice_snapshot;
+        if (snapshot?.financial && Array.isArray(snapshot.sessions)) {
             return res.json({
-                error: false, // Changed to false so it's not a protocol error
-                hasPending: true,
-                pendingCount,
-                message: `Tienes ${pendingCount} sesión${pendingCount > 1 ? 'es' : ''} sin confirmar pago en este mes. Por favor, márcalas como pagadas (transferencia o efectivo) antes de generar la factura.`
+                ...period,
+                sessions: snapshot.sessions.map(session => ({ ...session, canEditPrice: false })),
+                hasPending: false,
+                pendingCount: 0,
+                summary: { totalSessions: snapshot.sessions.length, subtotal: snapshot.financial.subtotal }
             });
         }
+        const events = await loadCalendarMonth(therapist_id, period);
+        const sessions = mergePayments(events, await loadPayments(pool, events))
+            .filter(session => session.paymentStatus !== 'cancelled')
+            .map(session => ({ ...session, canEditPrice: issued.rowCount === 0 }));
 
-        // Return sessions for invoice
-        res.json({
-            therapist: me.full_name,
-            year: y,
-            month: m,
-            sessions: billableSessions,
+        const pendingCount = sessions.filter(session => ['pending', 'unpaid'].includes(session.paymentStatus) &&
+            session.price !== 0).length;
+        const unresolvedCount = sessions.filter(session => session.price == null).length;
+        return res.json({
+            ...period,
+            sessions,
             hasPending: pendingCount > 0,
+            pendingCount,
+            unresolvedCount,
+            message: pendingCount ? `Hay ${pendingCount} sesiones pendientes de confirmar el pago.` : undefined,
             summary: {
-                totalSessions: billableSessions.length,
-                subtotal: totalAmount
+                totalSessions: sessions.length,
+                subtotal: sessions.reduce((sum, session) => sum + (session.price ?? 0), 0)
             }
         });
-
     } catch (error) {
-        console.error('Monthly therapist sessions error:', error);
-        res.status(500).json({ message: 'Error getting monthly sessions' });
+        return respondBillingError(res, error, 'No se pudieron cargar las sesiones del mes.');
     }
 };
 
@@ -867,13 +394,14 @@ exports.getMonthlyTherapistSessions = async (req, res) => {
  */
 exports.getMonthsOverview = async (req, res) => {
     try {
-        const currentYear = new Date().getFullYear();
+        const currentYear = Number(getMadridDate().slice(0, 4));
         const months = [];
 
         for (let m = 0; m < 12; m++) {
             months.push({
                 month: m,
-                name: new Date(currentYear, m).toLocaleDateString('es-ES', { month: 'long' }),
+                name: new Date(Date.UTC(currentYear, m, 1, 12))
+                    .toLocaleDateString('es-ES', { month: 'long', timeZone: 'UTC' }),
                 year: currentYear
             });
         }
@@ -1040,159 +568,119 @@ exports.updateCenterBillingData = async (req, res) => {
 exports.submitInvoice = async (req, res) => {
     try {
         const { therapist_id } = req.user;
-        const {
-            month,
-            year,
-            subtotal,
-            center_percentage,
-            center_amount,
-            irpf_percentage,
-            irpf_amount,
-            invoice_number,
-            excluded_session_ids,
-            sessions // Optional array of session items from frontend for the snapshot
-        } = req.body;
+        if (!therapist_id) throw new BillingError(400, 'Se requiere un perfil de terapeuta.');
+        const { year, month } = parsePeriod(req.body.year, req.body.month);
+        const { invoice_number, excluded_session_ids = [], expected_subtotal } = req.body;
+        const vatTreatment = req.body.vatTreatment ?? req.body.vat_treatment;
+        const numCenterPercentage = Number(req.body.center_percentage);
+        const numIrpfPercentage = Number(req.body.irpf_percentage);
 
-        // Validar explícitamente el tratamiento de IVA (obligatorio para facturas nuevas)
-        const rawVatTreatment = req.body.vatTreatment || req.body.vat_treatment;
-        if (!rawVatTreatment || !['EXEMPT', 'STANDARD'].includes(rawVatTreatment)) {
-            return res.status(400).json({
-                message: 'Debe seleccionar un tratamiento de IVA válido: "EXEMPT" (Exenta por prestación sanitaria) o "STANDARD" (IVA general 21%).'
-            });
+        if (!['EXEMPT', 'STANDARD'].includes(vatTreatment) ||
+            req.body.center_percentage == null || req.body.center_percentage === '' ||
+            !Number.isInteger(numCenterPercentage) || numCenterPercentage < 0 || numCenterPercentage > 100 ||
+            req.body.irpf_percentage == null || req.body.irpf_percentage === '' ||
+            ![0, 7, 15].includes(numIrpfPercentage)) {
+            throw new BillingError(400, 'Comprueba el porcentaje del centro, la retención de IRPF y el tratamiento del IVA.');
         }
-        const vatTreatment = rawVatTreatment;
+        if (!Array.isArray(excluded_session_ids) || !excluded_session_ids.every(id => typeof id === 'string') ||
+            new Set(excluded_session_ids).size !== excluded_session_ids.length ||
+            (invoice_number != null && (typeof invoice_number !== 'string' || invoice_number.length > 50))) {
+            throw new BillingError(400, 'Comprueba el número de factura y las sesiones excluidas.');
+        }
 
-        console.log('Submitting invoice with data:', {
-            therapist_id, year, month, invoice_number,
-            invoice_number_type: typeof invoice_number,
-            excluded_count: excluded_session_ids?.length,
-            vat_treatment: vatTreatment
+        const me = (await getAllTherapists()).find(therapist => String(therapist.id) === String(therapist_id));
+        if (!me) throw new BillingError(400, 'No se encontró el perfil de terapeuta.');
+        const therapistName = me.full_name;
+        const events = await loadCalendarMonth(therapist_id, { year, month });
+        const excludedCount = excluded_session_ids.length;
+
+        const financial = await transaction(async client => {
+            await lockTherapistBilling(client, therapist_id);
+            const existing = await client.query(
+                'SELECT 1 FROM invoice_submissions WHERE therapist_id = $1 AND month = $2 AND year = $3',
+                [therapist_id, month, year]
+            );
+            if (existing.rowCount) throw new BillingError(409, 'Ya se ha presentado una factura para este mes.');
+
+            const payments = await loadPayments(client, events);
+            const knownSessions = mergePayments(events, payments).filter(session => session.paymentStatus !== 'cancelled');
+            await assertSessionsNotPreviouslyInvoiced(client, therapist_id, knownSessions, { year, month });
+            const knownIds = new Set(knownSessions.map(session => session.id));
+            if (!excluded_session_ids.every(id => knownIds.has(id))) {
+                throw new BillingError(400, 'Hay sesiones excluidas que no pertenecen a este período o terapeuta.');
+            }
+            if (knownSessions.some(session => ['pending', 'unpaid'].includes(session.paymentStatus) && session.price !== 0)) {
+                throw new BillingError(409, 'Confirma los pagos pendientes antes de presentar la factura.');
+            }
+
+            const exclusions = new Set(excluded_session_ids);
+            const included = knownSessions.filter(session => !exclusions.has(session.id));
+            if (included.some(session => session.price == null)) {
+                throw new BillingError(409, 'Hay sesiones sin tarifa. Revisa sus precios antes de presentar la factura.');
+            }
+            const sessions = included.filter(session => session.price > 0)
+                .map(({ id, date, price, originalPrice, modifiedPrice }) => ({ id, date, price, originalPrice, modifiedPrice }));
+
+            if (!sessions.length) throw new BillingError(400, 'La factura debe incluir al menos una sesión con importe.');
+            const totals = calculateInvoiceAmounts(sessions, numCenterPercentage, numIrpfPercentage, vatTreatment);
+            if (expected_subtotal !== undefined && expected_subtotal !== totals.subtotal) {
+                throw new BillingError(409, 'El subtotal ha cambiado. Recarga la pre-factura y revisa los importes.');
+            }
+
+            const therapistData = (await client.query(
+                'SELECT * FROM therapist_billing_data WHERE therapist_id = $1', [therapist_id]
+            )).rows[0] || {};
+            const centerData = (await client.query('SELECT * FROM center_billing_data ORDER BY id LIMIT 1')).rows[0] || {};
+            const snapshot = {
+                version: 2,
+                issuedAt: new Date().toISOString(),
+                invoiceNumber: invoice_number || null,
+                therapist: {
+                    fullName: therapistData.full_name || therapistName,
+                    nif: therapistData.nif || '',
+                    addressLine1: therapistData.address_line1 || '',
+                    addressLine2: therapistData.address_line2 || '',
+                    city: therapistData.city || '',
+                    postalCode: therapistData.postal_code || '',
+                    iban: therapistData.iban || ''
+                },
+                center: {
+                    name: centerData.name || 'Esencialmente Psicología',
+                    legalName: centerData.legal_name || '',
+                    nif: centerData.nif || '',
+                    addressLine1: centerData.address_line1 || '',
+                    addressLine2: centerData.address_line2 || '',
+                    city: centerData.city || '',
+                    postalCode: centerData.postal_code || ''
+                },
+                sessions,
+                financial: totals
+            };
+            const usual = await findUsualPercentage(client, therapist_id);
+            const { rows: [invoice] } = await client.query(
+                `INSERT INTO invoice_submissions
+                    (therapist_id, month, year, subtotal, center_percentage, center_amount, irpf_percentage,
+                     irpf_amount, iva_percentage, iva_amount, total_amount, invoice_number, excluded_session_ids,
+                     vat_treatment, vat_exemption_reason, invoice_snapshot)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                 RETURNING id`,
+                [therapist_id, month, year, totals.subtotal, numCenterPercentage, totals.centerAmount,
+                    numIrpfPercentage, totals.irpfAmount, totals.vatPercentage, totals.vatAmount, totals.totalAmount,
+                    invoice_number || null, JSON.stringify(excluded_session_ids), vatTreatment,
+                    totals.vatExemptionReason, JSON.stringify(snapshot)]
+            );
+            await recordPercentageNotice(client, {
+                invoiceId: invoice.id, therapistId: therapist_id, therapistName, month, year,
+                userId: req.user.id, totals, usual
+            });
+            return totals;
         });
 
-        if (!therapist_id) {
-            return res.status(400).json({ message: 'User is not linked to a therapist profile' });
-        }
-
-        // Get therapist name for email
-        const therapists = await getAllTherapists();
-        const me = therapists.find(t => t.id === therapist_id);
-        const therapistName = me ? me.full_name : 'Terapeuta';
-
-        // Check if invoice already submitted
-        const existing = await pool.query(
-            'SELECT id FROM invoice_submissions WHERE therapist_id = $1 AND month = $2 AND year = $3',
-            [therapist_id, month, year]
-        );
-
-        // Prepare exclusions JSON
-        const exclusions = JSON.stringify(excluded_session_ids || []);
-        const excludedCount = excluded_session_ids ? excluded_session_ids.length : 0;
-
-        // Cálculos fiscales autoritativos en backend
-        const EXEMPTION_LEGAL_TEXT = 'Operación exenta de IVA conforme al artículo 20.Uno.3.º de la Ley 37/1992, de 28 de diciembre, del Impuesto sobre el Valor Añadido.';
-        const numSubtotal = parseFloat(subtotal) || 0;
-        const numCenterPercentage = parseFloat(center_percentage) || 0;
-        const numCenterAmount = parseFloat(center_amount) || 0;
-        const base = numSubtotal - numCenterAmount;
-
-        let finalIvaPercentage = 0;
-        let finalIvaAmount = 0;
-        let finalVatExemptionReason = null;
-
-        if (vatTreatment === 'EXEMPT') {
-            finalIvaPercentage = 0;
-            finalIvaAmount = 0;
-            finalVatExemptionReason = EXEMPTION_LEGAL_TEXT;
-        } else {
-            finalIvaPercentage = 21;
-            finalIvaAmount = parseFloat((base * 0.21).toFixed(2));
-            finalVatExemptionReason = null;
-        }
-
-        const numIrpfPercentage = parseFloat(irpf_percentage) || 0;
-        const numIrpfAmount = parseFloat((base * (numIrpfPercentage / 100)).toFixed(2));
-        const finalTotalAmount = parseFloat((base + finalIvaAmount - numIrpfAmount).toFixed(2));
-
-        // Obtener datos fiscales actuales para el snapshot documental inmutable
-        const therapistBillingRes = await pool.query(
-            'SELECT * FROM therapist_billing_data WHERE therapist_id = $1',
-            [therapist_id]
-        );
-        const therapistData = therapistBillingRes.rows[0] || {};
-
-        const centerDataRes = await pool.query('SELECT * FROM center_billing_data ORDER BY id LIMIT 1');
-        const centerData = centerDataRes.rows[0] || {};
-
-        let snapshotSessions = [];
-        if (Array.isArray(sessions) && sessions.length > 0) {
-            snapshotSessions = sessions.map(s => ({
-                price: parseFloat(s.price || 0)
-            }));
-        }
-
-        const invoiceSnapshot = {
-            version: 1,
-            issuedAt: new Date().toISOString(),
-            invoiceNumber: invoice_number || null,
-            therapist: {
-                fullName: therapistData.full_name || therapistName,
-                nif: therapistData.nif || '',
-                addressLine1: therapistData.address_line1 || '',
-                addressLine2: therapistData.address_line2 || '',
-                city: therapistData.city || '',
-                postalCode: therapistData.postal_code || '',
-                iban: therapistData.iban || ''
-            },
-            center: {
-                name: centerData.name || 'Esencialmente Psicología',
-                legalName: centerData.legal_name || '',
-                nif: centerData.nif || '',
-                addressLine1: centerData.address_line1 || '',
-                addressLine2: centerData.address_line2 || '',
-                city: centerData.city || '',
-                postalCode: centerData.postal_code || ''
-            },
-            sessions: snapshotSessions,
-            financial: {
-                subtotal: numSubtotal,
-                centerPercentage: numCenterPercentage,
-                centerAmount: numCenterAmount,
-                baseDisponible: parseFloat(base.toFixed(2)),
-                irpfPercentage: numIrpfPercentage,
-                irpfAmount: numIrpfAmount,
-                vatTreatment: vatTreatment,
-                vatPercentage: finalIvaPercentage,
-                vatAmount: finalIvaAmount,
-                vatExemptionReason: finalVatExemptionReason,
-                totalAmount: finalTotalAmount
-            }
-        };
-
-        const snapshotJson = JSON.stringify(invoiceSnapshot);
-
-        if (existing.rows.length > 0) {
-            // Update existing submission (permite rehacer factura si fue devuelta/revocada o reeditada)
-            await pool.query(
-                `UPDATE invoice_submissions 
-                SET subtotal = $1, center_percentage = $2, center_amount = $3, 
-                    irpf_percentage = $4, irpf_amount = $5, 
-                    iva_percentage = $6, iva_amount = $7,
-                    total_amount = $8, 
-                    invoice_number = $9, excluded_session_ids = $10,
-                    vat_treatment = $11, vat_exemption_reason = $12, invoice_snapshot = $13,
-                    submitted_at = NOW()
-                WHERE therapist_id = $14 AND month = $15 AND year = $16`,
-                [numSubtotal, numCenterPercentage, numCenterAmount, numIrpfPercentage, numIrpfAmount, finalIvaPercentage, finalIvaAmount, finalTotalAmount, invoice_number || null, exclusions, vatTreatment, finalVatExemptionReason, snapshotJson, therapist_id, month, year]
-            );
-        } else {
-            // Insert new submission
-            await pool.query(
-                `INSERT INTO invoice_submissions 
-                (therapist_id, month, year, subtotal, center_percentage, center_amount, irpf_percentage, irpf_amount, iva_percentage, iva_amount, total_amount, invoice_number, excluded_session_ids, vat_treatment, vat_exemption_reason, invoice_snapshot)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)`,
-                [therapist_id, month, year, numSubtotal, numCenterPercentage, numCenterAmount, numIrpfPercentage, numIrpfAmount, finalIvaPercentage, finalIvaAmount, finalTotalAmount, invoice_number || null, exclusions, vatTreatment, finalVatExemptionReason, snapshotJson]
-            );
-        }
+        const {
+            subtotal: numSubtotal, centerAmount: numCenterAmount, baseDisponible: base,
+            irpfAmount: numIrpfAmount, vatPercentage: finalIvaPercentage,
+            vatAmount: finalIvaAmount, totalAmount: finalTotalAmount
+        } = financial;
 
         // --- Send Email Notification to Admin ---
         if (process.env.RESEND_API_KEY) {
@@ -1250,10 +738,10 @@ exports.submitInvoice = async (req, res) => {
             }
         }
 
-        res.json({ message: existing.rows.length > 0 ? 'Factura actualizada correctamente' : 'Factura presentada correctamente' });
+        return res.json({ message: 'Factura presentada correctamente', financial });
     } catch (error) {
-        console.error('Error submitting invoice:', error);
-        res.status(500).json({ message: 'Error presenting invoice' });
+        if (error.code === '23505') return res.status(409).json({ message: 'Ya existe una factura con esos datos.' });
+        return respondBillingError(res, error, 'No se pudo presentar la factura.');
     }
 };
 
@@ -1356,35 +844,25 @@ exports.getReviewSummary = async (req, res) => {
             return res.status(400).json({ message: 'therapistId requerido' });
         }
 
-        // Get unreviewed paid sessions for this therapist
-        const result = await pool.query(`
-            SELECT 
-                sp.payment_type,
-                COUNT(*) as session_count,
-                SUM(COALESCE(sp.modified_price, sp.original_price, 55)) as total_amount
-            FROM session_payments sp
-            WHERE sp.therapist_id = $1
-              AND sp.payment_type IN ('transfer', 'cash')
-              AND sp.reviewed_at IS NULL
-              AND ($2::date IS NULL OR sp.session_date >= $2)
-              AND ($3::date IS NULL OR sp.session_date <= $3)
-            GROUP BY sp.payment_type
-        `, [therapistId, startDate || null, endDate || null]);
-
+        const result = await pool.query(
+            `SELECT payment_type, amount, modified_price, original_price
+             FROM session_payments
+             WHERE therapist_id = $1 AND payment_type IN ('transfer', 'cash') AND reviewed_at IS NULL
+                AND ($2::date IS NULL OR session_date >= $2)
+                AND ($3::date IS NULL OR session_date <= $3)`,
+            [therapistId, startDate || null, endDate || null]
+        );
         const summary = {
-            cash: { count: 0, amount: 0 },
-            transfer: { count: 0, amount: 0 }
+            cash: { count: 0, amount: 0, unknownCount: 0 },
+            transfer: { count: 0, amount: 0, unknownCount: 0 }
         };
-
-        result.rows.forEach(row => {
-            if (row.payment_type === 'cash') {
-                summary.cash.count = parseInt(row.session_count);
-                summary.cash.amount = parseFloat(row.total_amount);
-            } else if (row.payment_type === 'transfer') {
-                summary.transfer.count = parseInt(row.session_count);
-                summary.transfer.amount = parseFloat(row.total_amount);
-            }
-        });
+        for (const payment of result.rows) {
+            const bucket = summary[payment.payment_type];
+            const amount = getCollectedAmount(payment);
+            bucket.count++;
+            if (getRecordedPaymentAmount(payment) == null) bucket.unknownCount++;
+            if (amount != null) bucket.amount += amount;
+        }
 
         res.json({ summary, therapistId });
 
@@ -1419,8 +897,7 @@ exports.reviewPayments = async (req, res) => {
         // Build query conditions
         let query = `
             SELECT 
-                sp.id, sp.event_id,
-                COALESCE(sp.modified_price, sp.original_price, 55) as price
+                sp.id, sp.event_id, sp.payment_type, sp.amount, sp.modified_price, sp.original_price
             FROM session_payments sp
             WHERE sp.therapist_id = $1
               AND sp.payment_type = $2
@@ -1451,7 +928,11 @@ exports.reviewPayments = async (req, res) => {
         const unreviewedResult = await pool.query(query, params);
 
         const sessions = unreviewedResult.rows;
-        const expectedTotal = sessions.reduce((sum, s) => sum + parseFloat(s.price), 0);
+        const amounts = sessions.map(getCollectedAmount);
+        if (paymentType === 'cash' && amounts.includes(null)) {
+            throw new BillingError(409, 'Hay pagos en efectivo sin un importe registrado.');
+        }
+        const expectedTotal = amounts.reduce((sum, amount) => sum + Math.round((amount ?? 0) * 100), 0) / 100;
 
         // For cash, verify the amount matches
         if (paymentType === 'cash') {
@@ -1462,8 +943,8 @@ exports.reviewPayments = async (req, res) => {
                 });
             }
 
-            const confirmed = parseFloat(confirmedAmount);
-            if (Math.abs(confirmed - expectedTotal) > 0.01) {
+            const confirmed = Number(confirmedAmount);
+            if (!Number.isFinite(confirmed) || Math.round(confirmed * 100) !== Math.round(expectedTotal * 100)) {
                 return res.status(400).json({
                     message: `La cantidad confirmada (${confirmed}€) no coincide con el total esperado (${expectedTotal}€). Revisa las sesiones o ajusta la cantidad.`,
                     expectedAmount: expectedTotal,
@@ -1490,8 +971,7 @@ exports.reviewPayments = async (req, res) => {
         });
 
     } catch (error) {
-        console.error('Error reviewing payments:', error);
-        res.status(500).json({ message: 'Error reviewing payments' });
+        return respondBillingError(res, error, 'No se pudieron revisar los cobros.');
     }
 };
 
@@ -1539,9 +1019,18 @@ exports.getInvoiceSubmissions = async (req, res) => {
         const { year, month, therapistId } = req.query;
 
         let query = `
-            SELECT i.*, t.full_name as therapist_name, t.calendar_color_id as therapist_color_id
+            SELECT i.*, t.full_name as therapist_name, t.calendar_color_id as therapist_color_id,
+                CASE WHEN n.differs_from_usual THEN json_build_object(
+                    'usualTherapistPercentage', n.usual_therapist_percentage,
+                    'usualSource', n.usual_source,
+                    'newTherapistPercentage', n.new_therapist_percentage,
+                    'usualCenterAmount', n.usual_center_amount,
+                    'newCenterAmount', n.new_center_amount,
+                    'centerDifference', n.center_difference
+                ) END AS percentage_notice
             FROM invoice_submissions i
             LEFT JOIN therapists t ON i.therapist_id = t.id
+            LEFT JOIN invoice_percentage_notices n ON n.invoice_id = i.id
             WHERE 1=1
         `;
         const params = [];
@@ -1607,14 +1096,17 @@ exports.revokeInvoiceSubmission = async (req, res) => {
         let deleteResult;
         if (hasId) {
             deleteResult = await client.query(
-                'DELETE FROM invoice_submissions WHERE id = $1 RETURNING therapist_id, month, year',
+                `DELETE FROM invoice_submissions
+                 WHERE id = $1 AND validated IS NOT TRUE AND payment_date IS NULL
+                 RETURNING id, therapist_id, month, year`,
                 [id]
             );
         } else {
             deleteResult = await client.query(
                 `DELETE FROM invoice_submissions
                  WHERE therapist_id = $1 AND month = $2 AND year = $3
-                 RETURNING therapist_id, month, year`,
+                    AND validated IS NOT TRUE AND payment_date IS NULL
+                 RETURNING id, therapist_id, month, year`,
                 [therapistId, month, year]
             );
         }
@@ -1629,6 +1121,7 @@ exports.revokeInvoiceSubmission = async (req, res) => {
         const targetTherapistId = submission.therapist_id;
         const targetMonth = submission.month;
         const targetYear = submission.year;
+        await closePercentageNotice(client, submission.id, req.user?.id ?? null);
 
         // Send notification to therapist if user exists
         if (targetTherapistId !== null && targetTherapistId !== undefined) {
@@ -1679,99 +1172,32 @@ exports.revokeInvoiceSubmission = async (req, res) => {
  */
 exports.getInvoiceDetails = async (req, res) => {
     try {
-        const { year, month, therapistId } = req.query;
-
-        if (!therapistId || !year || month === undefined) {
-            return res.status(400).json({ message: 'Missing parameters' });
-        }
-
-        // 1. Get Therapist Billing Data
-        const billingDataRes = await pool.query(
-            'SELECT * FROM therapist_billing_data WHERE therapist_id = $1',
-            [therapistId]
-        );
-        const therapistData = billingDataRes.rows[0] || {};
-
-        // 2. Get Therapist Info (for name fallback)
-        const therapists = await getAllTherapists();
-        const therapist = therapists.find(t => t.id === parseInt(therapistId));
-        if (!therapistData.full_name && therapist) {
-            therapistData.full_name = therapist.full_name;
-        }
-
-        // 3. Get Sessions for that month
-        const y = parseInt(year);
-        const m = parseInt(month);
-        const startDate = new Date(y, m, 1);
-        const endDate = new Date(y, m + 1, 0, 23, 59, 59);
-
-        // Uses existing getSessions helper (assumes it's available in scope or imported)
-        // We know getSessions is defined in this file or imported. 
-        // Checking previous file reads, it seems getSessions calls google calendar.
-        // However, for invoices we should rely on what was persisted if possible?
-        // But the system design seems to rely on fetching from Calendar + SessionPayments DB.
-
-        const allSessions = await getSessions(
-            CALENDAR_ID,
-            startDate,
-            endDate,
-            null
-        );
-
-        const sessions = allSessions.filter(s => s.therapistId === parseInt(therapistId));
-
-        // Get payment status to attach prices
-        const sessionIds = sessions.map(s => s.id);
-
-        let paymentMap = {};
-        if (sessionIds.length > 0) {
-            const paymentResult = await pool.query(
-                `SELECT event_id, payment_type, marked_at, original_price, modified_price 
-                 FROM session_payments 
-                 WHERE event_id = ANY($1) AND therapist_id = $2`,
-                [sessionIds, therapistId]
-            );
-
-            paymentResult.rows.forEach(p => {
-                paymentMap[p.event_id] = p;
-            });
-        }
-
-        const processedSessions = [];
-        sessions.forEach(session => {
-            const payment = paymentMap[session.id];
-
-            // Default price logic matches getMonthlyTherapistSessions
-            if (payment) {
-                if (payment.original_price) session.price = parseFloat(payment.original_price);
-                if (payment.modified_price) session.price = parseFloat(payment.modified_price);
-                session.paymentStatus = payment.payment_type;
-            } else {
-                session.paymentStatus = 'pending';
-            }
-
-            // Only include potentially billable sessions (even if excluded later by ID)
-            // The frontend filters exclusions. We just provide the raw list.
-            if (session.price > 0 && session.paymentStatus !== 'cancelled' && !session.isLibre) {
-                processedSessions.push(session);
-            }
-        });
-
-        // Query submission record to check for invoice_snapshot
-        const subRes = await pool.query(
+        const { therapistId } = req.query;
+        if (!therapistId) throw new BillingError(400, 'Se requiere un terapeuta.');
+        const period = parsePeriod(req.query.year, req.query.month);
+        const submission = await pool.query(
             'SELECT invoice_snapshot FROM invoice_submissions WHERE therapist_id = $1 AND month = $2 AND year = $3',
-            [therapistId, m, y]
+            [therapistId, period.month, period.year]
         );
-        const snapshot = subRes.rows[0]?.invoice_snapshot || null;
+        if (!submission.rowCount) throw new BillingError(404, 'Factura no encontrada.');
+        const snapshot = submission.rows[0].invoice_snapshot;
+        if (snapshot?.financial && Array.isArray(snapshot.sessions)) {
+            return res.json({ therapistData: {}, sessions: snapshot.sessions, snapshot });
+        }
 
-        res.json({
-            therapistData,
-            sessions: processedSessions,
-            snapshot
-        });
-
+        const billingData = await pool.query(
+            'SELECT * FROM therapist_billing_data WHERE therapist_id = $1', [therapistId]
+        );
+        const therapistData = billingData.rows[0] || {};
+        if (!therapistData.full_name) {
+            const therapist = (await getAllTherapists()).find(item => String(item.id) === String(therapistId));
+            therapistData.full_name = therapist?.full_name;
+        }
+        const events = await loadCalendarMonth(therapistId, period);
+        const sessions = mergePayments(events, await loadPayments(pool, events))
+            .filter(session => session.price > 0 && session.paymentStatus !== 'cancelled');
+        return res.json({ therapistData, sessions, snapshot });
     } catch (error) {
-        console.error('Error getting invoice details:', error);
-        res.status(500).json({ message: 'Error getting invoice details' });
+        return respondBillingError(res, error, 'No se pudieron cargar los detalles de la factura.');
     }
 };

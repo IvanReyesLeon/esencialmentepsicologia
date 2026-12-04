@@ -1,0 +1,39 @@
+.percentage-notice {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 14px;
+    border: 1px solid #f0b429;
+    border-left-width: 5px;
+    border-radius: 6px;
+    background: #fff8e1;
+    color: #5c4200;
+    font-size: 0.9rem;
+    text-align: left;
+}
+
+.invoice-row.focused,
+.invoice-row.focused + .percentage-notice-row {
+    outline: 2px solid #1c7ed6;
+    outline-offset: -2px;
+}
+
+.percentage-notice-missing {
+    padding: 10px 14px;
+    margin-bottom: 10px;
+    border-radius: 6px;
+    background: #f1f3f5;
+    color: #495057;
+}
+
+.notification-open {
+    margin-top: 6px;
+    padding: 4px 10px;
+    border: 1px solid #1c7ed6;
+    border-radius: 4px;
+    background: #fff;
+    color: #1864ab;
+    font: inherit;
+    font-size: 0.8rem;
+    cursor: pointer;
+}

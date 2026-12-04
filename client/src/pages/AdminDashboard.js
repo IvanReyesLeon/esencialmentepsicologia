@@ -26,6 +26,7 @@ const AdminDashboard = () => {
   const navigate = useNavigate();
   const [user, setUser] = useState(null);
   const [activeTab, setActiveTab] = useState('hub'); // Start at 'hub'
+  const [focusInvoice, setFocusInvoice] = useState(null); // Invoice opened from a notification
   const [therapists, setTherapists] = useState([]);
   const [pricing, setPricing] = useState([]);
   const [workshops, setWorkshops] = useState([]);
@@ -70,7 +71,7 @@ const AdminDashboard = () => {
       // Pero por simplicidad cargamos.
       const [therapistsRes, pricingRes, workshopsRes] = await Promise.all([
         therapistAPI.getAll(),
-        pricingAPI.getAll(),
+        pricingAPI.getAdmin(),
         workshopAPI.getAll(true)
       ]);
       setTherapists(therapistsRes.data);
@@ -93,6 +94,10 @@ const AdminDashboard = () => {
       fetchData();
     }
   }, [user, fetchData]);
+
+  useEffect(() => {
+    if (activeTab !== 'expenses') setFocusInvoice(null);
+  }, [activeTab]);
 
   const handleLogout = async () => {
     // Close the session on the server; leave even if it cannot be reached.
@@ -243,7 +248,11 @@ const AdminDashboard = () => {
           </div>
 
           <div className="header-actions">
-            <NotificationBell />
+            <NotificationBell
+              onOpenInvoice={user.role === 'admin'
+                ? invoice => { setFocusInvoice({ ...invoice }); setActiveTab('expenses'); }
+                : undefined}
+            />
             <UserMenu
               user={user}
               onLogout={handleLogout}
@@ -275,7 +284,7 @@ const AdminDashboard = () => {
             {activeTab === 'blog' && <BlogTab />}
             {activeTab === 'billing' && <BillingTab user={user} calendarId={CALENDAR_ID} />}
             {activeTab === 'billing-dashboard' && <BillingDashboard user={user} />}
-            {activeTab === 'expenses' && <ExpensesTab user={user} />}
+            {activeTab === 'expenses' && <ExpensesTab user={user} focusInvoice={focusInvoice} />}
             {activeTab === 'patients' && <PatientsTab user={user} />}
             {activeTab === 'reminders' && <RemindersTab />}
             {activeTab === 'security' && user.role === 'admin' && <SecurityTab />}

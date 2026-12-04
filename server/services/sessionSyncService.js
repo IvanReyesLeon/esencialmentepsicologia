@@ -4,7 +4,8 @@
  */
 
 const { pool } = require('../config/db');
-const { getRawEvents, detectTherapist, isNonBillable } = require('./calendarService');
+const { getRawEvents, getTherapistMap, describeCalendarEvent, loadRecordedOwners } = require('./calendarService');
+const { getMadridDate, getMadridDayStart, getTariffCatalog } = require('./tariffService');
 
 /**
  * Parsear el título del evento para extraer nombre del paciente
@@ -14,7 +15,7 @@ const parsePatientName = (title) => {
     if (!title) return null;
 
     // Quitar el patrón /nombre/ que identifica al terapeuta
-    let cleaned = title.replace(/\/[^\/]+\//g, '').trim();
+    const cleaned = title.replace(/\/[^\/]+\//g, '').replace(/\[servicio:\s*[^\]]+\]/gi, '').trim();
 
     // Quitar palabras comunes que no son nombres de pacientes
     const nonPatientPatterns = [
@@ -65,20 +66,9 @@ const findOrCreatePatient = async (client, patientName) => {
 };
 
 /**
- * Calcular precio basado en duración
- */
-const calculatePrice = (durationMinutes, isBillable) => {
-    if (!isBillable) return 0;
-    if (durationMinutes <= 60) return 55;
-    if (durationMinutes <= 90) return 80;
-    return 80; // Default para sesiones largas
-};
-
-/**
  * Sincronizar eventos de un rango de fechas
  */
 const syncEvents = async (startDate, endDate) => {
-    const client = await pool.connect();
     const stats = {
         processed: 0,
         created: 0,
@@ -88,68 +78,35 @@ const syncEvents = async (startDate, endDate) => {
         patientsCreated: 0
     };
 
+    const [events, therapistMap, catalog] = await Promise.all([
+        getRawEvents(startDate, endDate), getTherapistMap(), getTariffCatalog()
+    ]);
+    const recordedOwners = await loadRecordedOwners(events);
+    const client = await pool.connect();
     try {
-        console.log(`🔄 Syncing events from ${startDate.toISOString()} to ${endDate.toISOString()}`);
-
-        // Obtener eventos de Google Calendar
-        const events = await getRawEvents(startDate, endDate);
-        console.log(`📅 Found ${events.length} events in Google Calendar`);
-
         await client.query('BEGIN');
 
         for (const event of events) {
+            stats.processed++;
+            const session = describeCalendarEvent(event, catalog, therapistMap, recordedOwners);
+            if (!session) {
+                stats.skipped++;
+                continue;
+            }
+            await client.query('SAVEPOINT sync_event');
             try {
-                stats.processed++;
-
-                const googleEventId = event.id;
+                const { id, therapistId, date, startTime, endTime, durationMinutes, price, serviceType, pricingId } = session;
                 const title = event.summary || '';
-                const startDateTime = event.start.dateTime || event.start.date;
-                const endDateTime = event.end.dateTime || event.end.date;
+                const isBillable = !session.isLibre && !session.isManagement;
+                const patientId = isBillable ? await findOrCreatePatient(client, parsePatientName(title)) : null;
+                const status = new Date(event.end.dateTime) <= new Date() ? 'completed' : 'scheduled';
 
-                // Parsear fechas
-                const startDT = new Date(startDateTime);
-                const endDT = new Date(endDateTime);
-                const sessionDate = startDT.toISOString().split('T')[0];
-                const startTime = startDT.toTimeString().split(' ')[0];
-                const endTime = endDT.toTimeString().split(' ')[0];
-                const durationMinutes = Math.round((endDT - startDT) / 60000);
-
-                // Detectar terapeuta
-                const therapistInfo = detectTherapist(title);
-                const therapistId = therapistInfo ? therapistInfo.id : null;
-
-                // Determinar si es facturable
-                // Anna (id=1) es gestión, no terapeuta - sus sesiones no son facturables
-                const isAnna = therapistInfo && therapistInfo.id === 1;
-                const isBillable = !isNonBillable(title) && !isAnna;
-
-                // Parsear nombre del paciente
-                const patientName = parsePatientName(title);
-                let patientId = null;
-
-                if (patientName && isBillable) {
-                    patientId = await findOrCreatePatient(client, patientName);
-                    if (patientId && !stats.patientsCreated) {
-                        // Contar solo si es nuevo (simplificado)
-                    }
-                }
-
-                // Calcular precio
-                const price = calculatePrice(durationMinutes, isBillable);
-
-                // Determinar estado
-                let status = 'scheduled';
-                if (new Date(sessionDate) < new Date()) {
-                    status = 'completed'; // Sesiones pasadas se marcan como completadas
-                }
-
-                // Upsert en la base de datos
                 const upsertResult = await client.query(`
                     INSERT INTO sessions (
                         google_event_id, therapist_id, patient_id, title,
                         session_date, start_time, end_time, duration_minutes,
-                        price, is_billable, status, synced_at
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+                        price, is_billable, status, session_type, tariff_pricing_id, tariff_price, uses_tariff, synced_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $9, true, NOW())
                     ON CONFLICT (google_event_id) 
                     DO UPDATE SET
                         therapist_id = EXCLUDED.therapist_id,
@@ -159,17 +116,23 @@ const syncEvents = async (startDate, endDate) => {
                         start_time = EXCLUDED.start_time,
                         end_time = EXCLUDED.end_time,
                         duration_minutes = EXCLUDED.duration_minutes,
-                        price = EXCLUDED.price,
+                        session_type = EXCLUDED.session_type,
+                        tariff_pricing_id = EXCLUDED.tariff_pricing_id,
+                        tariff_price = EXCLUDED.tariff_price,
+                        uses_tariff = sessions.uses_tariff AND sessions.price IS NOT DISTINCT FROM sessions.tariff_price,
+                        price = CASE WHEN sessions.uses_tariff AND sessions.price IS NOT DISTINCT FROM sessions.tariff_price
+                            THEN EXCLUDED.price ELSE sessions.price END,
                         is_billable = EXCLUDED.is_billable,
                         synced_at = NOW(),
                         updated_at = NOW()
                     RETURNING (xmax = 0) as is_insert
                 `, [
-                    googleEventId, therapistId, patientId, title,
-                    sessionDate, startTime, endTime, durationMinutes,
-                    price, isBillable, status
+                    id, therapistId, patientId, title,
+                    date, startTime, endTime, durationMinutes,
+                    price, isBillable, status, serviceType, pricingId
                 ]);
 
+                await client.query('RELEASE SAVEPOINT sync_event');
                 if (upsertResult.rows[0].is_insert) {
                     stats.created++;
                 } else {
@@ -177,7 +140,9 @@ const syncEvents = async (startDate, endDate) => {
                 }
 
             } catch (eventError) {
-                console.error(`Error processing event ${event.id}:`, eventError.message);
+                await client.query('ROLLBACK TO SAVEPOINT sync_event');
+                await client.query('RELEASE SAVEPOINT sync_event');
+                console.error('Error processing Calendar event:', eventError.code || eventError.name);
                 stats.errors++;
             }
         }
@@ -198,7 +163,7 @@ const syncEvents = async (startDate, endDate) => {
 
     } catch (error) {
         await client.query('ROLLBACK');
-        console.error('❌ Sync failed:', error);
+        console.error('❌ Sync failed:', error.code || error.name);
         throw error;
     } finally {
         client.release();
@@ -209,22 +174,18 @@ const syncEvents = async (startDate, endDate) => {
  * Sincronizar el año actual
  */
 const syncCurrentYear = async () => {
-    const now = new Date();
-    const startOfYear = new Date(now.getFullYear(), 0, 1);
-    const endOfYear = new Date(now.getFullYear(), 11, 31, 23, 59, 59);
-
-    return syncEvents(startOfYear, endOfYear);
+    const year = Number(getMadridDate().slice(0, 4));
+    return syncEvents(getMadridDayStart(`${year}-01-01`), getMadridDayStart(`${year + 1}-01-01`));
 };
 
 /**
  * Sincronizar el mes actual
  */
 const syncCurrentMonth = async () => {
-    const now = new Date();
-    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
-    const endOfMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
-
-    return syncEvents(startOfMonth, endOfMonth);
+    const monthStart = `${getMadridDate().slice(0, 7)}-01`;
+    const nextMonth = new Date(`${monthStart}T00:00:00Z`);
+    nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
+    return syncEvents(getMadridDayStart(monthStart), getMadridDayStart(nextMonth.toISOString().slice(0, 10)));
 };
 
 /**
@@ -232,10 +193,9 @@ const syncCurrentMonth = async () => {
  */
 const syncLastDays = async (days = 30) => {
     const now = new Date();
-    const startDate = new Date(now);
-    startDate.setDate(startDate.getDate() - days);
-
-    return syncEvents(startDate, now);
+    const startDate = new Date(`${getMadridDate(now)}T00:00:00Z`);
+    startDate.setUTCDate(startDate.getUTCDate() - days);
+    return syncEvents(getMadridDayStart(startDate.toISOString().slice(0, 10)), now);
 };
 
 module.exports = {

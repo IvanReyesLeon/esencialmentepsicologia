@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { notificationsAPI } from '../services/api';
 import './NotificationBell.css';
+import './PercentageNotice.css';
 
-const NotificationBell = () => {
+const NotificationBell = ({ onOpenInvoice }) => {
     const [notifications, setNotifications] = useState([]);
     const [isOpen, setIsOpen] = useState(false);
     const dropdownRef = useRef(null);
@@ -54,6 +55,12 @@ const NotificationBell = () => {
         }
     };
 
+    const openInvoice = (notification) => {
+        if (!notification.is_read) handleMarkAsRead(notification.id);
+        setIsOpen(false);
+        onOpenInvoice({ id: notification.invoice_id, month: notification.invoice_month, year: notification.invoice_year });
+    };
+
     const unreadCount = notifications.filter(n => !n.is_read).length;
 
     const getIcon = (type) => {
@@ -103,6 +110,15 @@ const NotificationBell = () => {
                                         <div className="notification-message">
                                             {notification.message}
                                         </div>
+                                        {onOpenInvoice && notification.invoice_id != null && notification.invoice_year != null && (
+                                            <button
+                                                type="button"
+                                                className="notification-open"
+                                                onClick={(event) => { event.stopPropagation(); openInvoice(notification); }}
+                                            >
+                                                Revisar factura
+                                            </button>
+                                        )}
                                         <div className="notification-date">
                                             {new Date(notification.created_at).toLocaleDateString()} {new Date(notification.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                                         </div>

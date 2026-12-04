@@ -1,16 +1,25 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { expensesAPI, billingAPI } from '../services/api';
 import ConfirmModal from './ConfirmModal';
+import PercentageNotice from './PercentageNotice';
 import './ExpensesTab.css';
 
-const ExpensesTab = ({ user }) => {
+const ExpensesTab = ({ user, focusInvoice }) => {
     const [activeTab, setActiveTab] = useState('invoices'); // invoices, expenses, config, quarterly
-    const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth());
-    const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
+    const [selectedMonth, setSelectedMonth] = useState(focusInvoice?.month ?? new Date().getMonth());
+    const [selectedYear, setSelectedYear] = useState(focusInvoice?.year ?? new Date().getFullYear());
+
+    useEffect(() => {
+        if (!focusInvoice) return;
+        setActiveTab('invoices');
+        setSelectedMonth(focusInvoice.month);
+        setSelectedYear(focusInvoice.year);
+    }, [focusInvoice]);
 
     // Data State
     const [expenses, setExpenses] = useState([]);
     const [invoices, setInvoices] = useState([]); // Submitted invoices from therapists
+    const [invoicesPeriod, setInvoicesPeriod] = useState(null); // Period the list was loaded for
     const [recurringExpenses, setRecurringExpenses] = useState([]);
     const [loading, setLoading] = useState(false);
     const [therapists, setTherapists] = useState([]); // Needed for names in invoice list
@@ -43,6 +52,7 @@ const ExpensesTab = ({ user }) => {
 
     const fetchMonthlyData = useCallback(async () => {
         setLoading(true);
+        setInvoicesPeriod(null);
         try {
             // 1. Get Expenses
             const expensesRes = await expensesAPI.getAll({ month: selectedMonth + 1, year: selectedYear });
@@ -57,6 +67,7 @@ const ExpensesTab = ({ user }) => {
                     ? invoicesRes.data
                     : (Array.isArray(invoicesRes.data?.submissions) ? invoicesRes.data.submissions : []);
                 setInvoices(invoicesList);
+                setInvoicesPeriod(`${selectedYear}-${selectedMonth}`);
             } catch (error) {
                 console.error('Error fetching invoices:', error);
                 setInvoices([]);
@@ -338,6 +349,12 @@ const ExpensesTab = ({ user }) => {
                         <div className="table-header">
                             <h3>Facturas Presentadas por Terapeutas (Total a pagar: {summary.totalInvoices.toFixed(2)}€)</h3>
                         </div>
+                        {focusInvoice && invoicesPeriod === `${focusInvoice.year}-${focusInvoice.month}`
+                            && !invoices.some(inv => inv.id === focusInvoice.id) && (
+                                <p className="percentage-notice-missing" role="status">
+                                    La factura de este aviso ya no está presentada: se devolvió para corregirla.
+                                </p>
+                            )}
                         <table className="expenses-table">
                             <thead>
                                 <tr>
@@ -351,7 +368,8 @@ const ExpensesTab = ({ user }) => {
                             </thead>
                             <tbody>
                                 {(Array.isArray(invoices) ? invoices : []).map(inv => (
-                                    <tr key={inv.id} className={`invoice-row ${inv.validated ? 'validated' : 'pending'}`}>
+                                    <React.Fragment key={inv.id}>
+                                    <tr className={`invoice-row ${inv.validated ? 'validated' : 'pending'} ${focusInvoice?.id === inv.id ? 'focused' : ''}`}>
                                         <td style={{ fontWeight: 'bold' }}>{inv.therapist_name}</td>
                                         <td>{Number(inv.subtotal).toFixed(2)} €</td>
                                         <td style={{ color: '#2b8a3e' }}>+{Number(inv.center_amount).toFixed(2)} €</td>
@@ -374,6 +392,18 @@ const ExpensesTab = ({ user }) => {
                                             </button>
                                         </td>
                                     </tr>
+                                    {inv.percentage_notice && (
+                                        <tr className="percentage-notice-row">
+                                            <td colSpan="6">
+                                                <PercentageNotice
+                                                    notice={inv.percentage_notice}
+                                                    therapistName={inv.therapist_name}
+                                                    period={`${months[inv.month]} ${inv.year}`}
+                                                />
+                                            </td>
+                                        </tr>
+                                    )}
+                                    </React.Fragment>
                                 ))}
                                 {(!Array.isArray(invoices) || invoices.length === 0) && (
                                     <tr><td colSpan="6" style={{ textAlign: 'center', padding: '30px', color: '#999' }}>No se han presentado facturas para este mes.</td></tr>

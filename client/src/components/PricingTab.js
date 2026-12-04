@@ -1,10 +1,22 @@
 import React, { useState, useEffect } from 'react';
 import { pricingAPI } from '../services/api';
 import Toast from '../components/Toast';
+import TariffRules from './TariffRules';
+import { useReviewedSave } from './TariffImpactDialog';
 
 const NEW_SERVICE_VALUE = '__new__';
 
-const emptyForm = () => ({ name: '', price: '', duration: '', description: '', is_active: true });
+const madridDateFormatter = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit', day: '2-digit'
+});
+const todayInMadrid = () => madridDateFormatter.format(new Date());
+const formatEffectiveDate = (date) => date === '0001-01-01'
+    ? 'Tarifa base'
+    : date.slice(0, 10).split('-').reverse().join('/');
+
+const emptyForm = () => ({
+    name: '', price: '', duration: '', description: '', is_public: true, effective_from: todayInMadrid()
+});
 
 const PricingTab = ({ pricing, onRefresh }) => {
     const [editing, setEditing] = useState({});
@@ -12,6 +24,7 @@ const PricingTab = ({ pricing, onRefresh }) => {
     const [localPricing, setLocalPricing] = useState([]);
     const [addForm, setAddForm] = useState(null); // { servicio, newServiceName } o null si cerrado
     const [newData, setNewData] = useState(emptyForm());
+    const [reviewedSave, impactDialog] = useReviewedSave((message) => setToast({ message, type: 'error' }));
 
     useEffect(() => {
         setLocalPricing(pricing);
@@ -59,7 +72,8 @@ const PricingTab = ({ pricing, onRefresh }) => {
                 price: priceItem.price,
                 duration: priceItem.duration,
                 description: priceItem.description || '',
-                is_active: priceItem.is_active
+                is_active: priceItem.is_active,
+                effective_from: priceItem.effective_from > todayInMadrid() ? priceItem.effective_from : todayInMadrid()
             }
         });
     };
@@ -70,55 +84,63 @@ const PricingTab = ({ pricing, onRefresh }) => {
         setEditing(newEditing);
     };
 
-    const handleSave = async (priceItem) => {
-        try {
-            const updates = editing[priceItem.id];
-            await pricingAPI.update(priceItem.id, updates);
-            await onRefresh();
-            handleCancel(priceItem.id);
-            setToast({ message: '✓ Tarifa actualizada correctamente', type: 'success' });
-        } catch (error) {
-            setToast({
-                message: error.response?.data?.message || 'Error al actualizar la tarifa',
-                type: 'error'
-            });
+    const handleSave = (priceItem) => {
+        const updates = editing[priceItem.id];
+        if (!updates.effective_from) {
+            setToast({ message: 'Selecciona la fecha de entrada en vigor', type: 'error' });
+            return;
         }
+        reviewedSave(
+            (confirmation) => pricingAPI.update(priceItem.id, { ...updates, ...confirmation }),
+            async () => {
+                await onRefresh();
+                handleCancel(priceItem.id);
+                setToast({ message: '✓ Tarifa actualizada correctamente', type: 'success' });
+            }
+        );
     };
 
-    const handleCreate = async () => {
-        if (!newData.name || !newData.price || !newData.duration) {
-            setToast({ message: 'Nombre, precio y duración son obligatorios', type: 'error' });
+    const handleCreate = () => {
+        if (!newData.name || newData.price === '' || !newData.duration || !newData.effective_from) {
+            setToast({ message: 'Nombre, precio, duración y fecha de entrada en vigor son obligatorios', type: 'error' });
             return;
         }
 
         const isNewService = addForm.servicio === NEW_SERVICE_VALUE;
+        const data = {
+            ...(isNewService
+                ? { new_service_name: newData.name }
+                : { session_type: addForm.servicio }),
+            name: newData.name,
+            price: newData.price,
+            duration: newData.duration,
+            description: newData.description,
+            is_public: newData.is_public,
+            effective_from: newData.effective_from
+        };
 
-        try {
-            await pricingAPI.create({
-                ...(isNewService
-                    ? { new_service_name: newData.name }
-                    : { session_type: addForm.servicio }),
-                name: newData.name,
-                price: newData.price,
-                duration: newData.duration,
-                description: newData.description,
-                is_active: newData.is_active
-            });
-            await onRefresh();
-            closeAddForm();
-            setToast({ message: '✓ Tarifa creada correctamente', type: 'success' });
-        } catch (error) {
-            setToast({
-                message: error.response?.data?.message || 'Error al crear la tarifa',
-                type: 'error'
-            });
-        }
+        reviewedSave(
+            (confirmation) => pricingAPI.create({ ...data, ...confirmation }),
+            async () => {
+                await onRefresh();
+                closeAddForm();
+                setToast({ message: '✓ Tarifa creada correctamente', type: 'success' });
+            }
+        );
     };
 
+    const reactivate = (priceItem) => reviewedSave(
+        (confirmation) => pricingAPI.update(priceItem.id, {
+            is_active: true, effective_from: todayInMadrid(), ...confirmation
+        }),
+        async () => {
+            await onRefresh();
+            setToast({ message: '✓ Tarifa reactivada', type: 'success' });
+        }
+    );
+
     const handleDelete = async (priceItem) => {
-        const message = priceItem.is_active
-            ? '¿Quieres desactivar y archivar esta tarifa? Dejará de verse en la web pública.'
-            : '¿Quieres eliminar definitivamente esta tarifa del historial? Esta acción es permanente y no se puede deshacer.';
+        const message = '¿Quieres archivar esta tarifa? Dejará de aplicarse a las sesiones desde hoy, saldrá de la web pública y se cancelarán sus cambios programados.';
 
         if (window.confirm(message)) {
             try {
@@ -131,19 +153,20 @@ const PricingTab = ({ pricing, onRefresh }) => {
         }
     };
 
+    // Web visibility is independent from billing: an internal tariff keeps applying.
     const toggleVisibility = async (priceItem) => {
         try {
-            const newActiveState = !priceItem.is_active;
+            const isPublic = !priceItem.is_public;
 
             setLocalPricing(prev => prev.map(p =>
-                p.id === priceItem.id ? { ...p, is_active: newActiveState } : p
+                p.id === priceItem.id ? { ...p, is_public: isPublic } : p
             ));
 
-            await pricingAPI.update(priceItem.id, { is_active: newActiveState });
+            await pricingAPI.update(priceItem.id, { is_public: isPublic });
             await onRefresh();
 
             setToast({
-                message: `✓ Tarifa ${newActiveState ? 'activada' : 'desactivada'}`,
+                message: isPublic ? '✓ Tarifa visible en la web' : '✓ Tarifa interna: no se muestra en la web',
                 type: 'success'
             });
         } catch (error) {
@@ -195,6 +218,7 @@ const PricingTab = ({ pricing, onRefresh }) => {
                 <label>Nombre</label>
                 <input
                     type="text"
+                    aria-label="Nombre"
                     value={newData.name}
                     onChange={(e) => setNewData({ ...newData, name: e.target.value })}
                     placeholder="Ej: Sesión de terapia EMDR"
@@ -206,6 +230,9 @@ const PricingTab = ({ pricing, onRefresh }) => {
                     <label>Precio (€)</label>
                     <input
                         type="number"
+                        min="0"
+                        step="0.01"
+                        aria-label="Precio (€)"
                         value={newData.price}
                         onChange={(e) => setNewData({ ...newData, price: e.target.value })}
                         placeholder="70"
@@ -215,12 +242,23 @@ const PricingTab = ({ pricing, onRefresh }) => {
                     <label>Duración (min)</label>
                     <input
                         type="number"
+                        aria-label="Duración (min)"
                         value={newData.duration}
                         onChange={(e) => setNewData({ ...newData, duration: e.target.value })}
                         placeholder="75"
                     />
                 </div>
             </div>
+
+            <label className="form-group" style={{ display: 'block', marginBottom: '1rem' }}>
+                Entrada en vigor
+                <input
+                    type="date"
+                    required
+                    value={newData.effective_from}
+                    onChange={(e) => setNewData({ ...newData, effective_from: e.target.value })}
+                />
+            </label>
 
             <div className="form-group" style={{ marginBottom: '1rem' }}>
                 <label>Descripción</label>
@@ -236,13 +274,14 @@ const PricingTab = ({ pricing, onRefresh }) => {
                 <label className="toggle-switch">
                     <input
                         type="checkbox"
-                        checked={newData.is_active}
-                        onChange={(e) => setNewData({ ...newData, is_active: e.target.checked })}
+                        aria-label="Mostrar en la web pública"
+                        checked={newData.is_public}
+                        onChange={(e) => setNewData({ ...newData, is_public: e.target.checked })}
                     />
                     <span className="toggle-slider"></span>
                 </label>
                 <span className="toggle-label" style={{ fontSize: '0.85rem', marginLeft: '0.5rem' }}>
-                    {newData.is_active ? 'Visible en web' : 'Oculto'}
+                    {newData.is_public ? 'Visible en web' : 'Interna (solo facturación)'}
                 </span>
             </div>
 
@@ -260,6 +299,7 @@ const PricingTab = ({ pricing, onRefresh }) => {
     return (
         <div className="tab-content">
             {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
+            {impactDialog}
 
             <div className="tab-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <h2>💰 Gestión de Precios</h2>
@@ -292,6 +332,8 @@ const PricingTab = ({ pricing, onRefresh }) => {
                             {group.items.map((priceItem) => {
                                 const isEditing = editing[priceItem.id];
                                 const editData = isEditing ? editing[priceItem.id] : {};
+                                const scheduledRates = priceItem.scheduled_rates?.filter(rate => rate.effective_from !== priceItem.effective_from) ?? [];
+                                const isScheduled = priceItem.effective_from > todayInMadrid();
 
                                 return (
                                     <div key={priceItem.id} className="pricing-item-row" style={{
@@ -323,22 +365,29 @@ const PricingTab = ({ pricing, onRefresh }) => {
                                                 <label className="toggle-switch">
                                                     <input
                                                         type="checkbox"
-                                                        checked={priceItem.is_active}
+                                                        aria-label={`Visible en web: ${priceItem.name || group.displayName}`}
+                                                        checked={priceItem.is_public}
                                                         onChange={() => toggleVisibility(priceItem)}
                                                     />
                                                     <span className="toggle-slider"></span>
                                                 </label>
                                                 <span className="toggle-label" style={{ fontSize: '0.8rem', marginLeft: '0.5rem' }}>
-                                                    {priceItem.is_active ? 'Visible en web' : 'Oculto'}
+                                                    {priceItem.is_public ? 'Visible en web' : 'Interna'}{isScheduled ? ' · Programada' : ''}
                                                 </span>
                                             </div>
-                                            <button
+                                            {(priceItem.is_active || priceItem.scheduled_rates?.some(rate => rate.is_active)) && <button
                                                 className="btn-text"
                                                 onClick={() => handleDelete(priceItem)}
                                                 style={{ color: '#dc3545', background: 'none', border: 'none', cursor: 'pointer', fontSize: '0.8rem' }}
                                             >
-                                                {priceItem.is_active ? 'Desactivar y Archivar' : 'Eliminar del historial'}
-                                            </button>
+                                                Archivar tarifa
+                                            </button>}
+                                            {!priceItem.is_active && !priceItem.scheduled_rates?.some(rate => rate.is_active) && <button
+                                                className="btn btn-small btn-secondary"
+                                                onClick={() => reactivate(priceItem)}
+                                            >
+                                                Reactivar tarifa
+                                            </button>}
                                         </div>
 
                                         {isEditing ? (
@@ -346,6 +395,7 @@ const PricingTab = ({ pricing, onRefresh }) => {
                                                 <div className="form-group" style={{ marginBottom: '1rem' }}>
                                                     <label style={{ fontSize: '0.8rem' }}>Nombre</label>
                                                     <input
+                                                        aria-label="Nombre"
                                                         type="text"
                                                         value={editData.name || ''}
                                                         onChange={(e) => updateField(priceItem.id, 'name', e.target.value)}
@@ -356,8 +406,11 @@ const PricingTab = ({ pricing, onRefresh }) => {
                                                     <div className="form-group" style={{ flex: 1, marginBottom: 0 }}>
                                                         <label style={{ fontSize: '0.8rem' }}>Precio (€)</label>
                                                         <input
+                                                            aria-label="Precio (€)"
                                                             type="number"
-                                                            value={editData.price || ''}
+                                                            min="0"
+                                                            step="0.01"
+                                                            value={editData.price ?? ''}
                                                             onChange={(e) => updateField(priceItem.id, 'price', e.target.value)}
                                                             style={{ padding: '0.5rem' }}
                                                         />
@@ -365,6 +418,7 @@ const PricingTab = ({ pricing, onRefresh }) => {
                                                     <div className="form-group" style={{ flex: 1, marginBottom: 0 }}>
                                                         <label style={{ fontSize: '0.8rem' }}>Duración (min)</label>
                                                         <input
+                                                            aria-label="Duración (min)"
                                                             type="number"
                                                             value={editData.duration || ''}
                                                             onChange={(e) => updateField(priceItem.id, 'duration', e.target.value)}
@@ -372,6 +426,15 @@ const PricingTab = ({ pricing, onRefresh }) => {
                                                         />
                                                     </div>
                                                 </div>
+                                                <label className="form-group" style={{ display: 'block', marginBottom: '1rem' }}>
+                                                    Entrada en vigor
+                                                    <input
+                                                        type="date"
+                                                        required
+                                                        value={editData.effective_from}
+                                                        onChange={(e) => updateField(priceItem.id, 'effective_from', e.target.value)}
+                                                    />
+                                                </label>
                                                 <div className="form-group">
                                                     <label style={{ fontSize: '0.8rem' }}>Descripción</label>
                                                     <textarea
@@ -396,11 +459,37 @@ const PricingTab = ({ pricing, onRefresh }) => {
                                                     <div className="pricing-name" style={{ fontWeight: 'bold' }}>{priceItem.name || group.displayName}</div>
                                                     <div className="pricing-price" style={{ fontSize: '1.2rem', fontWeight: 'bold' }}>{priceItem.price}€</div>
                                                     <div className="pricing-duration" style={{ color: '#666' }}>{priceItem.duration} minutos</div>
+                                                    {priceItem.effective_from && (
+                                                        <small>{priceItem.effective_from === '0001-01-01' ? 'Tarifa base' : `Entrada en vigor ${formatEffectiveDate(priceItem.effective_from)}`}</small>
+                                                    )}
+                                                    {scheduledRates.length > 0 && (
+                                                        <ul>
+                                                            {scheduledRates.map(rate => (
+                                                                <li key={rate.effective_from}>
+                                                                    {formatEffectiveDate(rate.effective_from)} · {rate.price} € · {rate.duration} min
+                                                                    {!rate.is_active && ' · Inactiva'}
+                                                                </li>
+                                                            ))}
+                                                        </ul>
+                                                    )}
+                                                    {priceItem.pricing_history?.some(rate => rate.effective_from !== priceItem.effective_from) && (
+                                                        <details>
+                                                            <summary>Historial de tarifas</summary>
+                                                            <ul>
+                                                                {priceItem.pricing_history.filter(rate => rate.effective_from !== priceItem.effective_from).map(rate => (
+                                                                    <li key={rate.effective_from}>
+                                                                        {formatEffectiveDate(rate.effective_from)} · {rate.price} € · {rate.duration} min
+                                                                        {!rate.is_active && ' · Inactiva'}
+                                                                    </li>
+                                                                ))}
+                                                            </ul>
+                                                        </details>
+                                                    )}
                                                     {priceItem.description && (
                                                         <p className="pricing-description" style={{ fontSize: '0.85rem', margin: '0.5rem 0' }}>{priceItem.description}</p>
                                                     )}
                                                 </div>
-                                                <button className="btn btn-small btn-secondary" onClick={() => handleEdit(priceItem)}>
+                                                <button className="btn btn-small btn-secondary" aria-label={`Editar tarifa ${priceItem.name || group.displayName}`} onClick={() => handleEdit(priceItem)}>
                                                     ✏️ Editar
                                                 </button>
                                             </div>
@@ -419,6 +508,13 @@ const PricingTab = ({ pricing, onRefresh }) => {
                     </div>
                 )}
             </div>
+
+            <TariffRules
+                pricing={pricing}
+                today={todayInMadrid()}
+                onRefresh={onRefresh}
+                onMessage={(message, type) => setToast({ message, type })}
+            />
         </div>
     );
 };

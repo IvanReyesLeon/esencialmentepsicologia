@@ -29,7 +29,7 @@ async function migrateSessionHistory() {
         // Add original_price column
         await client.query(`
             ALTER TABLE session_payments 
-            ADD COLUMN IF NOT EXISTS original_price DECIMAL(10, 2) DEFAULT 55.00
+            ADD COLUMN IF NOT EXISTS original_price DECIMAL(10, 2)
         `);
         console.log('✅ Added original_price column');
 

@@ -9,6 +9,16 @@ const path = require('path');
 const fs = require('fs');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 const { query } = require('./config/db');
+const integrity = require('./test-fixtures/invoice-integrity');
+
+// Huellas de las facturas emitidas. Se guarda fuera de git: el repositorio es público.
+const BASELINE_PATH = process.env.INVOICE_BASELINE ||
+    path.join(__dirname, '../.codex/state/invoice-baseline.json');
+
+function writeBaseline(baseline) {
+    fs.mkdirSync(path.dirname(BASELINE_PATH), { recursive: true });
+    fs.writeFileSync(BASELINE_PATH, JSON.stringify(baseline, null, 1));
+}
 
 // Literal canónico unificado para toda factura presentada mediante el nuevo sistema
 const CANONICAL_VAT_EXEMPTION_REASON = 'Operación exenta de IVA conforme al artículo 20.Uno.3.º de la Ley 37/1992, de 28 de diciembre, del Impuesto sobre el Valor Añadido.';
@@ -53,6 +63,12 @@ function calculateInvoice(subtotal, centerPercentage, irpfPercentage, vatTreatme
 }
 
 async function runTests() {
+    // Primera creación de la referencia; nunca sustituye una existente.
+    if (process.argv.includes('--record-baseline') && !fs.existsSync(BASELINE_PATH)) {
+        const { rows } = await query(integrity.QUERY);
+        writeBaseline(integrity.extendBaseline({ createdAt: new Date().toISOString(), invoices: {}, returned: {} }, rows));
+        console.log(`Referencia creada con ${rows.length} facturas.`);
+    }
     console.log('====================================================');
     console.log('  TEST SUITE: FACTURAS EXENTAS DE IVA (T1 - T21)    ');
     console.log('====================================================\n');
@@ -283,20 +299,13 @@ async function runTests() {
         assert.strictEqual(legacyInvoice.vat_treatment, null);
     });
 
-    // T13 — Verificación en base de datos real (Neon): CERO backfill en TODAS las facturas existentes
-    await asyncTest('T13 — Base de datos: 0 backfill en las 65 facturas existentes', async () => {
-        const res = await query(`
-            SELECT
-                COUNT(*) AS total_count,
-                COUNT(*) FILTER (WHERE vat_treatment IS NOT NULL) AS non_null_treatments,
-                COUNT(*) FILTER (WHERE invoice_snapshot IS NOT NULL) AS non_null_snapshots
-            FROM invoice_submissions;
-        `);
-        const row = res.rows[0];
-        console.log(`   [DB STATS] Total: ${row.total_count}, Con vat_treatment: ${row.non_null_treatments}, Con snapshot: ${row.non_null_snapshots}`);
-        assert.strictEqual(Number(row.total_count), 65, 'Deben existir 65 facturas registradas');
-        assert.strictEqual(Number(row.non_null_treatments), 0, 'No debe haber ningún vat_treatment en facturas históricas');
-        assert.strictEqual(Number(row.non_null_snapshots), 0, 'No debe haber ningún snapshot en facturas históricas');
+    // T13 — Base de datos real (solo lectura): CERO backfill en las facturas históricas
+    await asyncTest('T13 — Base de datos: 0 backfill en las facturas anteriores al snapshot', async () => {
+        const { rows } = await query(integrity.QUERY);
+        const legacy = rows.filter(row => row.id <= integrity.LAST_LEGACY_ID);
+        console.log(`   [DB STATS] Total: ${rows.length}, históricas: ${legacy.length}`);
+        assert.ok(legacy.length > 0, 'Debe haber facturas históricas que comprobar');
+        assert.deepStrictEqual(integrity.backfilled(rows), []);
     });
 
     // T14 — Test del texto legal exacto (comparación estricta y literal)
@@ -305,8 +314,8 @@ async function runTests() {
         assert.strictEqual(CANONICAL_VAT_EXEMPTION_REASON, expectedExact, 'El literal debe coincidir de forma idéntica con el canónico');
         
         // Verificar que el backend utiliza exactamente este texto
-        const backendCode = fs.readFileSync(path.join(__dirname, 'controllers/billingController.js'), 'utf8');
-        assert.ok(backendCode.includes(expectedExact), 'billingController.js debe contener exactamente el texto canónico');
+        const backendCode = fs.readFileSync(path.join(__dirname, 'services/billingAmounts.js'), 'utf8');
+        assert.ok(backendCode.includes(expectedExact), 'billingAmounts.js debe contener exactamente el texto canónico');
         
         // Verificar que el generador PDF incluye exactamente este texto
         const pdfCode = fs.readFileSync(path.join(__dirname, '../client/src/utils/invoicePdfGenerator.js'), 'utf8');
@@ -473,18 +482,14 @@ async function runTests() {
         // garantizando que un INSERT posterior del mismo período sea admitido sin violación de clave única.
     });
 
-    // T21 — Facturas legacy no devueltas permanecen legacy
-    await asyncTest('T21 — Facturas legacy no devueltas permanecen 100% legacy en DB', async () => {
-        // Comprobar que ninguna de las 65 facturas existentes en Neon fue alterada
-        const res = await query(`
-            SELECT
-                COUNT(*) as total,
-                COUNT(*) FILTER (WHERE vat_treatment IS NULL AND invoice_snapshot IS NULL) as legacy_count
-            FROM invoice_submissions;
-        `);
-        const { total, legacy_count } = res.rows[0];
-        assert.strictEqual(Number(total), 65);
-        assert.strictEqual(Number(legacy_count), 65, 'Todas las facturas existentes permanecen con vat_treatment=NULL e invoice_snapshot=NULL');
+    // T21 — Integridad histórica: ninguna factura registrada en la referencia puede cambiar
+    await asyncTest('T21 — Facturas emitidas intactas respecto a la referencia', async () => {
+        assert.ok(fs.existsSync(BASELINE_PATH),
+            'Falta la referencia de integridad. Créala una sola vez, tras revisar los datos, con --record-baseline.');
+        const baseline = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf8'));
+        const { rows } = await query(integrity.QUERY);
+        assert.deepStrictEqual(integrity.auditInvoices(rows, baseline, CANONICAL_VAT_EXEMPTION_REASON), []);
+        if (process.argv.includes('--record-baseline')) writeBaseline(integrity.extendBaseline(baseline, rows));
     });
 
     console.log('\n====================================================');

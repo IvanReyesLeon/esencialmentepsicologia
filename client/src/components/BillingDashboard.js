@@ -1,7 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { API_ROOT } from '../services/api';
-import { generateInvoicePDF, getMonthName } from '../utils/invoicePdfGenerator';
+import { generateInvoicePDF, isImmutableInvoiceSnapshot } from '../utils/invoicePdfGenerator';
 import './BillingDashboard.css';
+import PercentageNotice from './PercentageNotice';
 
 const API_URL = `${API_ROOT}/api`;
 
@@ -227,11 +228,13 @@ const BillingDashboard = ({ user }) => {
 
     const handleDownloadPDF = async (invoice) => {
         try {
-            const token = localStorage.getItem('token');
             const { year, month, therapist_id } = invoice;
+            if (isImmutableInvoiceSnapshot(invoice.invoice_snapshot)) {
+                generateInvoicePDF({ snapshot: invoice.invoice_snapshot, month, year });
+                return;
+            }
 
-            // Fetch Centre Data and Invoice Details (Therapist Data + Sessions)
-            // We need a new endpoint to get full details for admin reconstruction
+            const token = localStorage.getItem('token');
             const [centerRes, detailsRes] = await Promise.all([
                 // Add timestamp to prevent caching
                 fetch(`${API_URL}/admin/billing/center-data?t=${Date.now()}`, {
@@ -389,6 +392,14 @@ const BillingDashboard = ({ user }) => {
                                                 <td>{inv.invoice_number || '-'}</td>
                                                 <td style={{ fontWeight: 'bold' }}>{formatCurrency(inv.total_amount)}</td>
                                                 <td>
+                                                    {inv.percentage_notice && (
+                                                        <span
+                                                            className="exclusion-tag"
+                                                            title={`Porcentaje distinto: ${Number(inv.percentage_notice.usualTherapistPercentage)} % → ${Number(inv.percentage_notice.newTherapistPercentage)} % para terapeuta`}
+                                                        >
+                                                            ⚠️ {Number(inv.percentage_notice.newTherapistPercentage)} %
+                                                        </span>
+                                                    )}
                                                     {excludedCount > 0 && (
                                                         <span className="exclusion-tag" title={`${excludedCount} sesiones excluidas`}>
                                                             ⚠️ {excludedCount} Excl.
@@ -587,6 +598,11 @@ const BillingDashboard = ({ user }) => {
                                     <strong>Terapeuta:</strong> {selectedInvoiceDetails.therapistData?.full_name} <br />
                                     <strong>Periodo:</strong> {getMonthName(selectedInvoiceDetails.month)} {selectedInvoiceDetails.year}
                                 </div>
+                                <PercentageNotice
+                                    notice={selectedInvoiceDetails.percentage_notice}
+                                    therapistName={selectedInvoiceDetails.therapist_name}
+                                    period={`${getMonthName(selectedInvoiceDetails.month)} ${selectedInvoiceDetails.year}`}
+                                />
 
                                 <div className="bd-session-list">
                                     {selectedInvoiceDetails.sessions && selectedInvoiceDetails.sessions.length > 0 ? (

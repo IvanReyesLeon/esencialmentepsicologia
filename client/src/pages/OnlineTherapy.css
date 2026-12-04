@@ -315,6 +315,10 @@
 }
 
 /* --- Pricing Cards --- */
+.pricing-cards-container .tariff-status {
+  grid-column: 1 / -1;
+}
+
 .pricing-cards-container {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));

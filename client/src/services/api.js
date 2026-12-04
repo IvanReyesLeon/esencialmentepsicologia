@@ -119,6 +119,10 @@ export const therapistAPI = {
 
 export const pricingAPI = {
   getAll: () => api.get('/pricing'),
+  getAdmin: () => api.get('/pricing/admin'),
+  getRules: () => api.get('/pricing/rules'),
+  saveRule: (data) => api.put('/pricing/rules', data),
+  getHistory: () => api.get('/pricing/history'),
   getById: (id) => api.get(`/pricing/${id}`),
   create: (data) => api.post('/pricing', data),
   update: (id, data) => api.put(`/pricing/${id}`, data),

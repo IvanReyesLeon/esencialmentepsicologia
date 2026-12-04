@@ -5,6 +5,8 @@
 
 const { syncEvents, syncCurrentYear, syncCurrentMonth, syncLastDays } = require('../services/sessionSyncService');
 const { pool } = require('../config/db');
+const { getTariffCatalog, priceSession } = require('../services/tariffService');
+const { applyBillingPrice } = require('../services/billingAmounts');
 
 /**
  * Sincronizar sesiones del año actual
@@ -116,6 +118,44 @@ exports.getSyncStats = async (req, res) => {
     }
 };
 
+// Sessions that follow the catalog are priced with the tariffs in force now,
+// so an administration change shows without waiting for the next Calendar sync.
+const summarizeMonths = (rows, catalog) => {
+    const groups = new Map();
+    for (const row of rows) {
+        const key = `${row.owner_id}-${row.month}`;
+        const group = groups.get(key) || {
+            therapist_id: row.owner_id, therapist_name: row.therapist_name, month: row.month,
+            total_sessions: 0, billable_sessions: 0, cancelled_sessions: 0,
+            total_minutes: 0, total_revenue: 0, paid_amount: 0
+        };
+        groups.set(key, group);
+        group.total_sessions++;
+        if (row.status === 'cancelled') {
+            group.cancelled_sessions++;
+            continue;
+        }
+        group.billable_sessions++;
+        group.total_minutes += row.duration_minutes || 0;
+        const event = {
+            summary: row.title,
+            extendedProperties: { private: { session_type: row.session_type } }
+        };
+        const price = row.follows_tariff
+            ? priceSession(catalog, event, row.duration_minutes, row.civil_date).tariff?.price ?? null
+            : null;
+        const priced = applyBillingPrice({ price }, {
+            ...row,
+            stored_session_price: row.follows_tariff ? null : row.synced_price
+        });
+        if (row.payment_type !== 'cancelled') group.total_revenue += Math.round((priced.price ?? 0) * 100);
+        group.paid_amount += Math.round((priced.paidAmount ?? 0) * 100);
+    }
+    return [...groups.values()]
+        .map(group => ({ ...group, total_revenue: group.total_revenue / 100, paid_amount: group.paid_amount / 100 }))
+        .sort((a, b) => b.month - a.month || a.therapist_name.localeCompare(b.therapist_name));
+};
+
 /**
  * Obtener resumen de facturación mensual
  */
@@ -124,29 +164,26 @@ exports.getMonthlyBilling = async (req, res) => {
         const { year } = req.query;
         const targetYear = parseInt(year) || new Date().getFullYear();
 
-        const result = await pool.query(`
-            SELECT 
-                t.id as therapist_id,
-                t.full_name as therapist_name,
-                EXTRACT(MONTH FROM s.session_date) as month,
-                COUNT(*) as total_sessions,
-                COUNT(*) FILTER (WHERE s.is_billable = true AND s.status != 'cancelled') as billable_sessions,
-                COUNT(*) FILTER (WHERE s.status = 'cancelled') as cancelled_sessions,
-                SUM(s.duration_minutes) FILTER (WHERE s.status != 'cancelled') as total_minutes,
-                SUM(s.price) FILTER (WHERE s.is_billable = true AND s.status != 'cancelled') as total_revenue,
-                SUM(CASE WHEN sp.payment_type IN ('cash', 'transfer', 'bizum') THEN s.price ELSE 0 END) as paid_amount
-            FROM sessions s
-            JOIN therapists t ON s.therapist_id = t.id
-            LEFT JOIN session_payments sp ON s.google_event_id = sp.event_id
-            WHERE EXTRACT(YEAR FROM s.session_date) = $1
-            AND s.is_billable = true
-            GROUP BY t.id, t.full_name, EXTRACT(MONTH FROM s.session_date)
-            ORDER BY month DESC, therapist_name
-        `, [targetYear]);
+        const [rows, catalog] = await Promise.all([
+            pool.query(`
+                SELECT s.id AS row_id, s.therapist_id AS owner_id, t.full_name AS therapist_name,
+                       EXTRACT(MONTH FROM s.session_date)::int AS month, s.session_date::text AS civil_date,
+                       s.title, s.session_type, s.duration_minutes, s.status, s.price AS synced_price,
+                       (s.uses_tariff AND s.price IS NOT DISTINCT FROM s.tariff_price) AS follows_tariff,
+                       sp.payment_type, sp.amount, sp.original_price, sp.modified_price,
+                       sp.billing_price_override, sp.billing_use_tariff, sp.billing_frozen_price
+                FROM sessions s
+                JOIN therapists t ON s.therapist_id = t.id
+                LEFT JOIN session_payments sp ON s.google_event_id = sp.event_id AND s.therapist_id = sp.therapist_id
+                WHERE s.session_date >= make_date($1, 1, 1) AND s.session_date < make_date($1 + 1, 1, 1)
+                    AND s.is_billable = true
+            `, [targetYear]),
+            getTariffCatalog()
+        ]);
 
         res.json({
             year: targetYear,
-            data: result.rows
+            data: summarizeMonths(rows.rows, catalog)
         });
     } catch (error) {
         console.error('Get monthly billing error:', error);

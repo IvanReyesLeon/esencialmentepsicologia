@@ -1,157 +1,175 @@
 const {
-  getAllPricing,
-  getPricingById,
-  getPricingBySessionType,
-  createPricing,
-  createPricingForType,
-  findOrCreateSessionType,
-  updatePricing,
-  deletePricing,
-  hardDeletePricing
+    listPricing, getPricingById, deletePricing, listRules, listHistory, saveChange, simulateChange
 } = require('../models/pricingQueries');
+const { getMadridDate, isCalendarDate, getTariffCatalog } = require('../services/tariffService');
+const { computeImpact, impactToken } = require('../services/tariffImpact');
 
-// @desc    Get all pricing
-// @route   GET /api/pricing
-// @access  Public
+const EARLIEST_EFFECTIVE_DATE = '2000-01-01';
+const validEffectiveDate = value => isCalendarDate(value) && value >= EARLIEST_EFFECTIVE_DATE;
+
+const validId = value => /^\d+$/.test(value) && Number(value) > 0 && Number(value) <= 2147483647;
+
+const validatePricing = (body, creating) => {
+    const { session_type, new_service_name, name, price, duration, description, is_active, is_public, effective_from } = body || {};
+    const validName = typeof name === 'string' && !!name.trim() && name.length <= 150;
+    const validPrice = ['number', 'string'].includes(typeof price) && /^\d{1,8}(?:\.\d{1,2})?$/.test(String(price));
+    const validDuration = ['number', 'string'].includes(typeof duration) && /^\d+$/.test(String(duration)) && Number(duration) > 0 && Number(duration) <= 2147483647;
+    if (creating && (!new_service_name && !session_type || !validName || !validPrice || !validDuration)) {
+        return { error: 'El nombre, el servicio, el precio y la duración son obligatorios.' };
+    }
+    if ((name !== undefined && !validName) || (description !== undefined && typeof description !== 'string')) {
+        return { error: 'Comprueba el nombre y la descripción de la tarifa.' };
+    }
+    if ((price !== undefined && !validPrice) || (duration !== undefined && !validDuration) || (is_active !== undefined && typeof is_active !== 'boolean') ||
+        (is_public !== undefined && typeof is_public !== 'boolean')) {
+        return { error: 'Comprueba el precio, la duración y el estado de la tarifa.' };
+    }
+    if ((new_service_name !== undefined && new_service_name !== '' && (typeof new_service_name !== 'string' || !new_service_name.trim() || new_service_name.length > 100)) ||
+        (session_type !== undefined && (typeof session_type !== 'string' || session_type.length > 50))) {
+        return { error: 'Comprueba el nombre del servicio.' };
+    }
+    if (effective_from !== undefined && !validEffectiveDate(effective_from)) {
+        return { error: 'Selecciona una fecha de entrada en vigor válida.' };
+    }
+    return { updates: {
+        session_type, new_service_name: new_service_name?.trim() || null, name: name?.trim(),
+        price, duration, description, is_active, is_public, effective_from: effective_from ?? getMadridDate()
+    } };
+};
+
+const validateRule = (body) => {
+    const { duration, pricing_id, effective_from } = body || {};
+    const minutes = Number(duration);
+    const id = pricing_id === null || pricing_id === '' ? null : Number(pricing_id);
+    if (!Number.isInteger(minutes) || minutes <= 0 || minutes > 1440 || pricing_id === undefined ||
+        (id !== null && !validId(String(id))) ||
+        (effective_from !== undefined && !validEffectiveDate(effective_from))) {
+        return { error: 'Indica la duración, la tarifa asignada y la fecha de entrada en vigor.' };
+    }
+    return { updates: { duration: minutes, pricing_id: id, effective_from: effective_from ?? getMadridDate() } };
+};
+
+// Turns a request into the change it describes, validated.
+const buildChange = (type, id, body) => {
+    if (type === 'rule') {
+        const { error, updates } = validateRule(body);
+        return error ? { error } : { change: { type, updates } };
+    }
+    if (type !== 'create' && !(type === 'update' && validId(String(id)))) return { error: 'Cambio de tarifa no válido.' };
+    const { error, updates } = validatePricing(body, type === 'create');
+    if (error) return { error };
+    return { change: type === 'create' ? { type, updates } : { type, id: Number(id), updates } };
+};
+
+const isRetroactive = ({ type, updates }) => updates.effective_from < getMadridDate() &&
+    (type !== 'update' || [updates.price, updates.duration, updates.is_active].some(value => value !== undefined));
+
+const previewImpact = async (actor, change) => {
+    const { before, after, found } = await simulateChange(actor, change, getTariffCatalog);
+    if (!found) return null;
+    const impact = await computeImpact({ before, after, from: change.updates.effective_from });
+    return { ...impact, token: impactToken(change, impact) };
+};
+
+// A change dated in the past is saved only with the token of the impact that
+// administration has just reviewed.
+const commitChange = async (req, res, type) => {
+    try {
+        const { error, change } = buildChange(type, req.params.id, req.body);
+        if (error) return res.status(400).json({ message: error });
+        if (isRetroactive(change)) {
+            const impact = await previewImpact(req.user, change);
+            if (!impact) return res.status(404).json({ message: 'Tarifa no encontrada.' });
+            if (req.body.impact_token !== impact.token) {
+                return res.status(409).json({
+                    message: 'Este cambio tiene efecto retroactivo. Revisa su impacto antes de confirmarlo.', impact
+                });
+            }
+        }
+        const result = await saveChange(req.user, change);
+        if (!result) return res.status(404).json({ message: 'Tarifa no encontrada.' });
+        res.json(result);
+    } catch (error) {
+        handleError(res, error);
+    }
+};
+
+exports.previewChange = async (req, res) => {
+    try {
+        const { type, id, data } = req.body || {};
+        const { error, change } = buildChange(type, id, data);
+        if (error) return res.status(400).json({ message: error });
+        const impact = await previewImpact(req.user, change);
+        if (!impact) return res.status(404).json({ message: 'Tarifa no encontrada.' });
+        res.json({ ...impact, retroactive: isRetroactive(change) });
+    } catch (error) {
+        handleError(res, error);
+    }
+};
+
+exports.getRules = async (req, res) => {
+    try {
+        res.json(await listRules());
+    } catch (error) {
+        handleError(res, error);
+    }
+};
+
+exports.getHistory = async (req, res) => {
+    try {
+        res.json(await listHistory());
+    } catch (error) {
+        handleError(res, error);
+    }
+};
+
+exports.saveRule = (req, res) => commitChange(req, res, 'rule');
+
+const handleError = (res, error) => {
+    if (error.status === 400) return res.status(400).json({ message: error.message });
+    console.error('Pricing operation failed:', error.code || error.name);
+    return res.status(500).json({ message: 'No se pudo completar la operación de tarifas.' });
+};
+
 exports.getAllPricing = async (req, res) => {
-  try {
-    const pricing = await getAllPricing();
-    res.json(pricing);
-  } catch (error) {
-    console.error('Get pricing error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
+    try {
+        res.json(await listPricing());
+    } catch (error) {
+        handleError(res, error);
+    }
 };
 
-// @desc    Get single pricing
-// @route   GET /api/pricing/:id
-// @access  Public
+exports.getAdminPricing = async (req, res) => {
+    try {
+        res.json(await listPricing({ admin: true }));
+    } catch (error) {
+        handleError(res, error);
+    }
+};
+
 exports.getPricing = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const pricing = await getPricingById(id);
-
-    if (!pricing) {
-      return res.status(404).json({ message: 'Pricing not found' });
+    try {
+        const pricing = validId(req.params.id) && await getPricingById(req.params.id);
+        if (!pricing) return res.status(404).json({ message: 'Tarifa no encontrada.' });
+        res.json(pricing);
+    } catch (error) {
+        handleError(res, error);
     }
-
-    res.json(pricing);
-  } catch (error) {
-    console.error('Get pricing error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
 };
 
-// @desc    Create pricing (dentro de un servicio existente, o creando uno nuevo al vuelo)
-// @route   POST /api/pricing
-// @access  Private/Admin
-exports.upsertPricing = async (req, res) => {
-  try {
-    const { session_type, new_service_name, name, price, duration, description, is_active } = req.body;
+exports.upsertPricing = (req, res) => commitChange(req, res, 'create');
 
-    if ((!session_type && !new_service_name) || price === undefined || duration === undefined || !name) {
-      return res.status(400).json({ message: 'El nombre, el servicio, el precio y la duración son obligatorios' });
-    }
-
-    // Resolver el servicio: uno existente (por slug) o uno nuevo creado al vuelo
-    let sessionTypeId;
-    let sessionTypeName = session_type;
-    if (new_service_name) {
-      const sessionType = await findOrCreateSessionType(new_service_name);
-      sessionTypeId = sessionType.id;
-      sessionTypeName = sessionType.name;
-    }
-
-    // Regla de integridad: no permitir dos tarifas ACTIVAS con la misma duración dentro del mismo servicio
-    const activePricing = await getPricingBySessionType(sessionTypeName);
-    const isDurationDuplicate = is_active !== false && activePricing.some(p => parseInt(p.duration) === parseInt(duration));
-    if (isDurationDuplicate) {
-      return res.status(400).json({ message: `Ya existe una opción ACTIVA con la duración de ${duration} minutos para este servicio` });
-    }
-
-    const pricing = sessionTypeId
-      ? await createPricingForType(sessionTypeId, name, price, duration, description || '', is_active)
-      : await createPricing(sessionTypeName, price, duration, description || '', name, is_active);
-
-    res.json(pricing);
-  } catch (error) {
-    console.error('Create pricing error:', error);
-    res.status(400).json({ message: error.message });
-  }
+exports.updatePricing = (req, res) => {
+    if (!validId(req.params.id)) return res.status(404).json({ message: 'Tarifa no encontrada.' });
+    return commitChange(req, res, 'update');
 };
 
-// @desc    Update pricing
-// @route   PUT /api/pricing/:id
-// @access  Private/Admin
-exports.updatePricing = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const updates = req.body;
-
-    const currentPricing = await getPricingById(id);
-    if (!currentPricing) {
-      return res.status(404).json({ message: 'Pricing not found' });
-    }
-
-    // --- VALIDACIÓN DE REACTIVACIÓN ---
-    // Si el usuario intenta poner is_active: true en algo que estaba false,
-    // solo se valida que no choque con otra tarifa activa de la misma duración.
-    if (updates.is_active === true && currentPricing.is_active === false) {
-      const activePricing = await getPricingBySessionType(currentPricing.session_type_name);
-
-      const durationToCheck = updates.duration || currentPricing.duration;
-      const isDuplicate = activePricing.some(p => parseInt(p.duration) === parseInt(durationToCheck));
-      if (isDuplicate) {
-        return res.status(400).json({ 
-          message: `No se puede activar. Ya existe otra opción activa con la duración de ${durationToCheck} minutos.` 
-        });
-      }
-    }
-
-    // --- VALIDACIÓN DE DURACIÓN (si cambia y está/estará activo) ---
-    const willBeActive = updates.is_active !== undefined ? updates.is_active : currentPricing.is_active;
-    if (updates.duration && willBeActive) {
-      const activePricing = await getPricingBySessionType(currentPricing.session_type_name);
-      const isDuplicate = activePricing.some(p => p.id !== parseInt(id) && parseInt(p.duration) === parseInt(updates.duration));
-      if (isDuplicate) {
-        return res.status(400).json({ 
-          message: `Ya existe otra opción activa con la duración de ${updates.duration} minutos para este servicio` 
-        });
-      }
-    }
-
-    const pricing = await updatePricing(id, updates);
-    res.json(pricing);
-  } catch (error) {
-    console.error('Update pricing error:', error);
-    res.status(400).json({ message: error.message });
-  }
-};
-
-// @desc    Delete pricing
-// @route   DELETE /api/pricing/:id
-// @access  Private/Admin
 exports.deletePricing = async (req, res) => {
-  try {
-    const { id } = req.params;
-
-    // Verificar estado actual para decidir si es soft o hard delete
-    const currentPricing = await getPricingById(id);
-    if (!currentPricing) {
-      return res.status(404).json({ message: 'Pricing not found' });
+    try {
+        const pricing = validId(req.params.id) && await deletePricing(req.params.id, req.user);
+        if (!pricing) return res.status(404).json({ message: 'Tarifa no encontrada.' });
+        res.json({ message: 'Tarifa archivada. Se conserva el historial de vigencia.' });
+    } catch (error) {
+        handleError(res, error);
     }
-
-    if (currentPricing.is_active) {
-      // Si está activo, lo desactivamos y archivamos
-      await deletePricing(id);
-      res.json({ message: 'Precio desactivado y archivado correctamente' });
-    } else {
-      // Si ya estaba inactivo (archivado), lo borramos definitivamente
-      await hardDeletePricing(id);
-      res.json({ message: 'Precio eliminado definitivamente del historial' });
-    }
-  } catch (error) {
-    console.error('Delete pricing error:', error);
-    res.status(500).json({ message: 'Error al procesar la eliminación' });
-  }
 };

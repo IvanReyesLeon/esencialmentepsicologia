@@ -24,10 +24,10 @@ router.get('/billing/monthly-sessions', auth, billingController.getMonthlyTherap
 // Therapist: Mark a session as paid
 router.post('/billing/sessions/:eventId/payment', auth, billingController.markSessionPaid);
 
-// Therapist/Admin: Update session price (before marking payment)
+// Therapist/Admin: Update the price for an open billing period
 router.post('/billing/sessions/:eventId/price', auth, billingController.updateSessionPrice);
 
-// Admin: Revoke price change and reset to pending
+// Admin: Restore the effective tariff
 router.post('/billing/sessions/:eventId/revoke-price', auth, billingController.revokePriceChange);
 
 // Billing: Therapist billing data

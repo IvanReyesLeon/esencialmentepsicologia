@@ -1,5 +1,8 @@
 const { google } = require('googleapis');
 const path = require('path');
+const {
+    MADRID_TIME_ZONE, getMadridDateTime, getMadridDayStart, getTariffCatalog, priceSession
+} = require('./tariffService');
 
 // Configure Auth using GoogleAuth (works more reliably)
 const SCOPES = ['https://www.googleapis.com/auth/calendar.readonly'];
@@ -26,56 +29,29 @@ if (process.env.GOOGLE_CREDENTIALS) {
 
 const auth = new google.auth.GoogleAuth(authConfig);
 
-// Pricing based on duration
-const PRICING = {
-    60: 55,   // 1 hour = 55€
-    90: 80,   // 1.5 hours = 80€
-};
-
-/**
- * Calculate price based on session duration in minutes
- */
-const calculatePrice = (durationMinutes) => {
-    if (durationMinutes <= 60) return PRICING[60];
-    if (durationMinutes <= 90) return PRICING[90];
-    // For longer sessions, use 90min rate
-    return PRICING[90];
-};
-
 /**
  * Get weeks of a given month
  */
 const getWeeksOfMonth = (year, month) => {
     const weeks = [];
-    const firstDay = new Date(year, month, 1);
-    const lastDay = new Date(year, month + 1, 0);
+    const currentDate = new Date(Date.UTC(year, month, 1));
+    const lastDay = new Date(Date.UTC(year, month + 1, 0));
+    currentDate.setUTCDate(currentDate.getUTCDate() - ((currentDate.getUTCDay() + 6) % 7));
 
-    // Find first Monday of the week containing the 1st
-    let currentDate = new Date(firstDay);
-    const dayOfWeek = currentDate.getDay();
-    const diff = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-    currentDate.setDate(currentDate.getDate() + diff);
-
-    let weekNumber = 1;
-    while (currentDate <= lastDay || currentDate.getMonth() === month) {
-        const weekStart = new Date(currentDate);
+    while (currentDate <= lastDay) {
         const weekEnd = new Date(currentDate);
-        weekEnd.setDate(weekEnd.getDate() + 6);
-        weekEnd.setHours(23, 59, 59, 999);
+        weekEnd.setUTCDate(weekEnd.getUTCDate() + 6);
+        const nextWeek = new Date(weekEnd);
+        nextWeek.setUTCDate(nextWeek.getUTCDate() + 1);
 
         weeks.push({
-            weekNumber,
-            start: weekStart,
-            end: weekEnd,
-            label: `${weekStart.getDate()}-${weekEnd.getDate()} ${getMonthName(weekEnd.getMonth())}`
+            weekNumber: weeks.length + 1,
+            start: getMadridDayStart(currentDate.toISOString().slice(0, 10)),
+            end: new Date(getMadridDayStart(nextWeek.toISOString().slice(0, 10)).getTime() - 1),
+            label: `${currentDate.getUTCDate()}-${weekEnd.getUTCDate()} ${getMonthName(weekEnd.getUTCMonth())}`
         });
 
-        currentDate.setDate(currentDate.getDate() + 7);
-        weekNumber++;
-
-        // Stop if we've gone past the month
-        if (weekStart.getMonth() > month && weekStart.getFullYear() >= year) break;
-        if (weekNumber > 6) break; // Safety limit
+        currentDate.setUTCDate(currentDate.getUTCDate() + 7);
     }
 
     return weeks;
@@ -118,13 +94,20 @@ const pool = require('../config/db');
 const getTherapistMap = async () => {
     try {
         const result = await pool.query('SELECT id, full_name, calendar_color_id, calendar_alias FROM therapists WHERE is_active = true OR id IN (SELECT therapist_id FROM users)');
-        const map = {};
+        const map = Object.create(null);
+        const priorities = Object.create(null);
 
         // Helper to add entry
-        const addEntry = (key, therapist) => {
+        const addEntry = (key, therapist, priority) => {
             const normalizedKey = normalizeText(key);
             if (!normalizedKey) return;
+            if (priorities[normalizedKey] > priority) return;
+            if (priorities[normalizedKey] === priority && map[normalizedKey]?.id !== therapist.id) {
+                map[normalizedKey] = null;
+                return;
+            }
 
+            priorities[normalizedKey] = priority;
             map[normalizedKey] = {
                 id: therapist.id,
                 name: therapist.full_name,
@@ -136,16 +119,16 @@ const getTherapistMap = async () => {
         result.rows.forEach(t => {
             // 0. Primary Alias (User defined) - Highest priority (override others if needed)
             if (t.calendar_alias) {
-                addEntry(t.calendar_alias, t);
+                addEntry(t.calendar_alias, t, 3);
             }
 
             // 1. Full name
-            addEntry(t.full_name, t);
+            addEntry(t.full_name, t, 2);
 
             // 2. First name (e.g., "Mariana")
             const firstName = t.full_name.split(' ')[0];
             if (firstName.length > 2) {
-                addEntry(firstName, t);
+                addEntry(firstName, t, 1);
             }
 
             // 3. Manual aliases support
@@ -153,22 +136,15 @@ const getTherapistMap = async () => {
             Object.entries(MANUAL_ALIASES).forEach(([alias, targetName]) => {
                 if (normalizeText(t.full_name) === normalizeText(targetName) ||
                     t.full_name.includes(targetName)) {
-                    addEntry(alias, t);
+                    addEntry(alias, t, 2);
                 }
             });
         });
 
-        // Add explicit 'patri' if not mapped (legacy fallback)
-        if (!map['patri']) {
-            // If Patri exists in DB she will be added above. If not, maybe keep fallback?
-            // Let's assume she is in DB or this fallback is needed only if she's not.
-            // map['patri'] = { id: 6, name: 'Patri', colorId: '4', color: '#e67c73' };
-        }
-
         return map;
     } catch (error) {
-        console.error('Error building therapist map:', error);
-        return {}; // Return empty map on error to avoid crashes, will result in "Sin asignar"
+        console.error('Error building therapist map:', error.code || error.name);
+        throw new Error('No se pudo cargar la asignación de terapeutas en Calendar.');
     }
 };
 
@@ -186,124 +162,140 @@ const normalizeText = (text) => {
  * Requires a therapistMap (built from DB). If not provided, returns unknown.
  */
 const detectTherapist = (title, therapistMap = {}) => {
+    const unassigned = { id: null, name: 'Sin asignar', colorId: 'default', color: '#e0e0e0' };
     const normalizedTitle = normalizeText(title);
 
     // Priority 1: Extract text between slashes: /nombre/
     const match = title.match(/\/([^/]+)\//);
 
     if (match) {
-        const therapistTag = match[1].toLowerCase().trim();
-        const normalizedTag = normalizeText(match[1]);
-
-        // Try exact match or normalized match in map
-        if (therapistMap[normalizedTag]) {
-            return therapistMap[normalizedTag];
-        }
-
-        // Try searching keys that contain the tag (partial match for tag?)
-        // Usually tags are exact: /mariana/ -> matches 'mariana' key
+        const key = normalizeText(match[1]);
+        return Object.hasOwn(therapistMap, key) ? therapistMap[key] || unassigned : unassigned;
     }
 
     // Priority 2: Search for therapist keys anywhere in the title
     // Sort keys by length descending to match "Maria Jose" before "Maria"
     const keys = Object.keys(therapistMap).sort((a, b) => b.length - a.length);
 
+    const matches = [];
     for (const key of keys) {
         // Skip very short keys to avoid false positives (e.g. "a", "el")
         if (key.length < 3) continue;
 
         // Create a pattern that matches the key as a separate word
         // \b matches word boundaries
-        const pattern = new RegExp(`\\b${key}\\b`, 'i');
+        const literalKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const pattern = new RegExp(`\\b${literalKey}\\b`, 'i');
         if (pattern.test(normalizedTitle)) {
-            return therapistMap[key];
+            const therapist = therapistMap[key];
+            if (therapist && !matches.some(match => match.id === therapist.id)) matches.push(therapist);
         }
     }
 
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) return unassigned;
+
     // No therapist detected
-    return { id: null, name: 'Sin asignar', colorId: 'default', color: '#e0e0e0' };
+    return unassigned;
 };
 
-/**
- * Get individual sessions for a date range
- * Now fetches therapist map dynamically
- */
+// Ownership already recorded for an event: a registered payment or an issued invoice.
+// It is only evidence when every record names the same person.
+const loadRecordedOwners = async events => {
+    const ids = events.map(event => event.id).filter(Boolean);
+    if (!ids.length) return new Map();
+    const { rows } = await pool.query(`
+        WITH evidence AS (
+            SELECT event_id, therapist_id FROM session_payments
+            WHERE event_id = ANY($1::text[]) AND therapist_id IS NOT NULL
+            UNION
+            SELECT item->>'id', invoice.therapist_id
+            FROM invoice_submissions invoice
+            CROSS JOIN LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(invoice.invoice_snapshot->'sessions') = 'array'
+                    THEN invoice.invoice_snapshot->'sessions' ELSE '[]'::jsonb END) item
+            WHERE item->>'id' = ANY($1::text[])
+        ), unanimous AS (
+            SELECT event_id, MIN(therapist_id) AS therapist_id
+            FROM evidence GROUP BY event_id HAVING COUNT(DISTINCT therapist_id) = 1
+        )
+        SELECT unanimous.event_id, t.id, t.full_name, t.calendar_color_id
+        FROM unanimous JOIN therapists t ON t.id = unanimous.therapist_id
+    `, [ids]);
+    return new Map(rows.map(row => [row.event_id, {
+        id: row.id,
+        name: row.full_name,
+        colorId: String(row.calendar_color_id || '8'),
+        color: GOOGLE_COLORS[String(row.calendar_color_id)] || '#616161'
+    }]));
+};
+
+const describeCalendarEvent = (event, catalog, therapistMap, recordedOwners) => {
+    if (!event.start?.dateTime || !event.end?.dateTime || event.status === 'cancelled') return null;
+
+    const title = event.summary || '';
+    const startTime = new Date(event.start.dateTime);
+    const endTime = new Date(event.end.dateTime);
+    const durationMinutes = Math.round((endTime - startTime) / 60000);
+    if (!Number.isFinite(durationMinutes) || durationMinutes <= 0) return null;
+
+    const start = getMadridDateTime(startTime);
+    const end = getMadridDateTime(endTime);
+    // The title decides. When it cannot, an existing record keeps the session with
+    // its owner; without one the session stays unassigned, pending review.
+    const named = detectTherapist(title, therapistMap);
+    const therapist = named.id ? named : recordedOwners?.get(event.id) ?? named;
+    const isLibre = isNonBillable(title);
+    const isManagement = therapist.id === 1 || title.toLowerCase().includes('anna');
+    const { serviceType, tariff } = priceSession(catalog, event, durationMinutes, start.date);
+
+    return {
+        id: event.id,
+        title: title || 'Sin título',
+        start: event.start.dateTime,
+        end: event.end.dateTime,
+        date: start.date,
+        startTime: start.time,
+        endTime: end.time,
+        durationMinutes,
+        serviceType,
+        serviceTypeId: isLibre || isManagement ? null : tariff?.session_type_id ?? null,
+        pricingId: isLibre || isManagement ? null : tariff?.pricing_id ?? null,
+        price: isLibre || isManagement ? 0 : tariff?.price ?? null,
+        isLibre,
+        isManagement,
+        colorId: therapist.colorId,
+        therapistId: therapist.id,
+        therapistName: therapist.name,
+        therapistColor: therapist.color,
+        dayOfWeek: startTime.toLocaleDateString('es-ES', { weekday: 'long', timeZone: MADRID_TIME_ZONE }),
+    };
+};
+
 const getSessions = async (calendarId, startDate, endDate, colorId = null) => {
+    const [events, therapistMap, catalog] = await Promise.all([
+        getRawEvents(startDate, endDate, calendarId), getTherapistMap(), getTariffCatalog()
+    ]);
+    const selected = events
+        .filter(event => colorId === null || (event.colorId || 'default') === String(colorId))
+        .filter(event => new Date(event.start?.dateTime) >= startDate && new Date(event.start?.dateTime) < endDate);
+    const owners = await loadRecordedOwners(selected);
+    return selected
+        .map(event => describeCalendarEvent(event, catalog, therapistMap, owners))
+        .filter(session => session && !session.isManagement)
+        .map(session => ({ ...session, startTime: session.startTime.slice(0, 5), endTime: session.endTime.slice(0, 5) }));
+};
+
+const getSessionById = async (calendarId, eventId) => {
+    const [authClient, therapistMap, catalog] = await Promise.all([auth.getClient(), getTherapistMap(), getTariffCatalog()]);
+    const calendar = google.calendar({ version: 'v3', auth: authClient });
     try {
-        const [authClient, eventsList, therapistMap] = await Promise.all([
-            auth.getClient(),
-            // We'll fetch events in the next step, just getting deps here
-            Promise.resolve(null),
-            getTherapistMap()
-        ]);
-
-        const calendar = google.calendar({ version: 'v3', auth: authClient });
-
-        const response = await calendar.events.list({
-            calendarId,
-            timeMin: startDate.toISOString(),
-            timeMax: endDate.toISOString(),
-            singleEvents: true,
-            orderBy: 'startTime',
-            maxResults: 500,
-        });
-
-        const events = response.data.items || [];
-        const sessions = [];
-
-        events.forEach(event => {
-            // Skip all-day events
-            if (!event.start.dateTime || !event.end.dateTime) return;
-
-            const title = event.summary || '';
-            const lowerTitle = title.toLowerCase();
-
-            // Check if it's a non-billable event (free room slot or cancelled session)
-            const isLibre = lowerTitle.includes('libre');
-            const isAnulada = lowerTitle.includes('anulada');
-            const isNoDisponible = lowerTitle.includes('no disponible');
-            const isNonBillable = isLibre || isAnulada || isNoDisponible;
-
-            // Skip Anna's sessions - she's the manager, billed separately
-            if (title.toLowerCase().includes('anna')) return;
-
-            const eventColorId = event.colorId || 'default';
-
-            // Filter by color if specified
-            if (colorId !== null && eventColorId !== String(colorId)) return;
-
-            const startTime = new Date(event.start.dateTime);
-            const endTime = new Date(event.end.dateTime);
-            const durationMinutes = (endTime - startTime) / (1000 * 60);
-
-            // Non-billable events (libre/anulada) have 0 price
-            const price = isNonBillable ? 0 : calculatePrice(durationMinutes);
-
-            // Detect therapist from title using dynamic map
-            const therapist = detectTherapist(event.summary || '', therapistMap);
-
-            sessions.push({
-                id: event.id,
-                title: event.summary || 'Sin título',
-                date: startTime.toISOString().split('T')[0],
-                startTime: startTime.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }),
-                endTime: endTime.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' }),
-                durationMinutes,
-                price,
-                isLibre: isNonBillable, // Flag for UI (libre or anulada)
-                colorId: therapist.colorId,
-                therapistId: therapist.id,
-                therapistName: therapist.name,
-                therapistColor: therapist.color,
-                dayOfWeek: startTime.toLocaleDateString('es-ES', { weekday: 'long' }),
-            });
-        });
-
-        return sessions;
-
+        const { data } = await calendar.events.get({ calendarId, eventId });
+        const session = describeCalendarEvent(data, catalog, therapistMap, await loadRecordedOwners([data]));
+        return session?.isManagement ? null : session;
     } catch (error) {
-        console.error('Error fetching calendar sessions:', error);
-        throw error;
+        if ([404, 410].includes(error.code)) return null;
+        throw new Error('No se pudo consultar la sesión en Calendar.');
     }
 };
 
@@ -366,35 +358,43 @@ const isNonBillable = (title) => {
 /**
  * Get raw events from Google Calendar (no processing)
  */
-const getRawEvents = async (startDate, endDate) => {
+const getRawEvents = async (startDate, endDate, calendarId = 'esencialmentepsicologia@gmail.com') => {
     try {
         const authClient = await auth.getClient();
         const calendar = google.calendar({ version: 'v3', auth: authClient });
 
-        const response = await calendar.events.list({
-            calendarId: 'esencialmentepsicologia@gmail.com', // Consistent ID
-            timeMin: startDate.toISOString(),
-            timeMax: endDate.toISOString(),
-            singleEvents: true,
-            orderBy: 'startTime',
-            maxResults: 2500,
-        });
+        const events = [];
+        let pageToken;
+        do {
+            const { data } = await calendar.events.list({
+                calendarId,
+                timeMin: startDate.toISOString(),
+                timeMax: endDate.toISOString(),
+                singleEvents: true,
+                orderBy: 'startTime',
+                maxResults: 2500,
+                pageToken,
+            });
+            events.push(...(data.items || []));
+            pageToken = data.nextPageToken;
+        } while (pageToken);
 
-        return response.data.items || [];
+        return events;
     } catch (error) {
-        console.error('Error fetching raw events:', error);
-        throw error;
+        console.error('Error fetching raw events:', error.code || error.name);
+        throw new Error('No se pudieron consultar las sesiones en Calendar.');
     }
 };
 
 module.exports = {
     getSessions,
+    getSessionById,
     getWeeklySummary,
     getWeeksOfMonth,
-    calculatePrice,
+    describeCalendarEvent,
+    loadRecordedOwners,
     detectTherapist,
     getTherapistMap, // Export so other services can use it
     getRawEvents,
     isNonBillable,
-    PRICING
 };
